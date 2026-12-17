@@ -402,7 +402,7 @@ def _probe_cuda(issues: list[ReadinessIssue], *, required: bool) -> None:
             return
         device_count = torch.cuda.device_count()
         local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
-        if device_count < min(local_world, 8):
+        if device_count < local_world:
             issues.append(
                 ReadinessIssue(
                     "cuda_device_count",
