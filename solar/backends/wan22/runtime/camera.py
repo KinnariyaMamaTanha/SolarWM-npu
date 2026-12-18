@@ -33,7 +33,7 @@ def transform_relative_viewmats(
     """Apply linear or logd4 to first-frame-relative W2C translation.
 
     The stored camera remains authoritative. Compression is applied only when
-    PRoPE consumes it, using FP32 norm arithmetic (FP64 for FP64 input).
+    PRoPE consumes it, using FP32 norm arithmetic (FP64 for FP64 input off NPU).
     """
 
     import torch
@@ -49,7 +49,11 @@ def transform_relative_viewmats(
         return viewmats
 
     translation = viewmats[..., :3, 3]
-    compute_dtype = torch.float64 if viewmats.dtype == torch.float64 else torch.float32
+    compute_dtype = (
+        torch.float32
+        if viewmats.device.type == "npu"
+        else (torch.float64 if viewmats.dtype == torch.float64 else torch.float32)
+    )
     working = translation.to(dtype=compute_dtype)
     norm = torch.linalg.vector_norm(working, dim=-1, keepdim=True)
     safe_norm = norm.clamp_min(torch.finfo(compute_dtype).tiny)

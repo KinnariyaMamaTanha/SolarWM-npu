@@ -11,6 +11,7 @@ import numpy as np
 
 from solar.errors import ConfigurationError
 
+from .accel import resolve_accelerator
 from .topology import Topology
 
 _MODEL_INIT_NAMESPACES = {
@@ -72,9 +73,9 @@ def seed_process(seed: int, *, deterministic: bool = False) -> None:
     except ImportError:
         return
     torch.manual_seed(value)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(value)
-    if deterministic:
+    accelerator = resolve_accelerator()
+    accelerator.manual_seed_all(value)
+    if deterministic and accelerator.kind == "cuda":
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 

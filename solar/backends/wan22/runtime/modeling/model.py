@@ -17,7 +17,7 @@ def sinusoidal_embedding_1d(dim, position):
     # preprocess
     assert dim % 2 == 0
     half = dim // 2
-    position = position.type(torch.float64)
+    position = position.type(torch.float32 if position.device.type == "npu" else torch.float64)
 
     # calculation
     sinusoid = torch.outer(position, torch.pow(10000, -torch.arange(half).to(position).div(half)))
@@ -35,8 +35,50 @@ def rope_params(max_seq_len, dim, theta=10000):
     return freqs
 
 
+def prepare_rope_freqs(freqs, device):
+    device = torch.device(device)
+    if device.type == "npu":
+        if freqs.is_complex():
+            # Convert before transfer: NPU cannot hold the complex128 table.
+            freqs = torch.view_as_real(freqs.to(device="cpu", dtype=torch.complex64)).contiguous()
+        if freqs.device == device and freqs.dtype == torch.float32:
+            return freqs
+        return freqs.to(device=device, dtype=torch.float32)
+    return freqs.to(device) if freqs.device != device else freqs
+
+
 def rope_apply(x, grid_sizes, freqs):
     n, c = x.size(2), x.size(3) // 2
+
+    if x.device.type == "npu" or not freqs.is_complex():
+        freqs_cos, freqs_sin = (
+            (freqs.real.float(), freqs.imag.float())
+            if freqs.is_complex()
+            else (freqs[..., 0].float(), freqs[..., 1].float())
+        )
+        splits = [c - 2 * (c // 3), c // 3, c // 3]
+        freqs_cos = freqs_cos.split(splits, dim=1)
+        freqs_sin = freqs_sin.split(splits, dim=1)
+        output = []
+        for i, (f, h, w) in enumerate(grid_sizes.tolist()):
+            seq_len = f * h * w
+            cos_i, sin_i = [
+                torch.cat(
+                    [
+                        table[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+                        table[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                        table[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+                    ],
+                    dim=-1,
+                ).reshape(seq_len, 1, c)
+                for table in (freqs_cos, freqs_sin)
+            ]
+            x_re, x_im = x[i, :seq_len].float().reshape(seq_len, n, -1, 2).unbind(-1)
+            out_re = x_re * cos_i - x_im * sin_i
+            out_im = x_re * sin_i + x_im * cos_i
+            x_i = torch.stack((out_re, out_im), dim=-1).flatten(2)
+            output.append(torch.cat([x_i, x[i, seq_len:].float()]))
+        return torch.stack(output).type_as(x)
 
     # split freqs
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
@@ -444,8 +486,7 @@ class WanModel(ModelMixin, ConfigMixin):
             assert y is not None
         # params
         device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
+        self.freqs = prepare_rope_freqs(self.freqs, device)
 
         if y is not None:
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]

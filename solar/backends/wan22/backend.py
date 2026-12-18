@@ -140,7 +140,13 @@ class Wan22Backend:
             return run_stage2_training(config)
         self._unsupported_training_route()
 
-    def readiness(self, config: Mapping[str, Any], *, require_cuda: bool = False) -> Any:
+    def readiness(
+        self,
+        config: Mapping[str, Any],
+        *,
+        require_cuda: bool = False,
+        require_accelerator: bool | None = None,
+    ) -> Any:
         """Inspect dependencies, assets, indexes, and optionally CUDA."""
 
         self.validate_config(config)
@@ -148,10 +154,15 @@ class Wan22Backend:
 
         train = config.get("train", {})
         stage2 = isinstance(train, Mapping) and str(train.get("stage")) == "stage2"
+        kwargs = (
+            {"require_accelerator": require_accelerator}
+            if require_accelerator is not None
+            else {"require_cuda": require_cuda}
+        )
         return probe_runtime(
             config,
             family=self.family,
-            require_cuda=require_cuda,
+            **kwargs,
             require_transformer_weights=not stage2,
         )
 
@@ -161,11 +172,13 @@ class Wan22Backend:
 
         train = config.get("train", {})
         stage2 = isinstance(train, Mapping) and str(train.get("stage")) == "stage2"
+        probe_kwargs = (
+            {"require_accelerator": True}
+            if self.family == "wan22_ti2v_5b"
+            else {"require_cuda": True}
+        )
         probe_runtime(
-            config,
-            family=self.family,
-            require_cuda=True,
-            require_transformer_weights=not stage2,
+            config, family=self.family, **probe_kwargs, require_transformer_weights=not stage2
         ).require_ready()
         if self.family == "wan22_ti2v_5b" and stage2:
             from .runtime.stage2 import run_stage2_inference
@@ -184,7 +197,12 @@ class Wan22Backend:
         # the narrower CUDA and file checks through the action-aware probe.
         from .runtime.readiness import probe_runtime
 
-        probe_runtime(config, family=self.family, require_cuda=True).require_ready()
+        probe_kwargs = (
+            {"require_accelerator": True}
+            if self.family == "wan22_ti2v_5b"
+            else {"require_cuda": True}
+        )
+        probe_runtime(config, family=self.family, **probe_kwargs).require_ready()
         from .runtime.preencode import run_wan_preencode
 
         run_wan_preencode(config)

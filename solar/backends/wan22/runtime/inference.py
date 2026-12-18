@@ -39,6 +39,13 @@ from solar.inference.validation_plan import (
     validation_plan_key,
     validation_plan_payload,
 )
+from solar.runtime.accel import (
+    autocast,
+    copy_to_host,
+    empty_cache,
+    make_generator,
+    resolve_accelerator,
+)
 from solar.runtime.create_only import publish_directory_no_replace
 from solar.runtime.output_layout import (
     camera_inference_output_layout,
@@ -622,13 +629,10 @@ def _encode_mp4(frames: Any, *, fps: float) -> bytes:
     executable = shutil.which("ffmpeg")
     if executable is None:
         raise BackendContractError("Wan inference requires ffmpeg to encode MP4 artifacts")
-    array = (
-        ((frames[0].float().clamp(-1, 1) + 1.0) * 127.5)
-        .round()
-        .to(dtype=__import__("torch").uint8)
-        .cpu()
-        .numpy()
+    pixels = (
+        ((frames[0].float().clamp(-1, 1) + 1.0) * 127.5).round().to(dtype=__import__("torch").uint8)
     )
+    array = copy_to_host(pixels, path="validation_d2h").numpy()
     if array.ndim != 4 or array.shape[1] != 3:
         raise BackendContractError(f"Wan VAE decoded unexpected video shape {tuple(array.shape)}")
     array = np.transpose(array, (0, 2, 3, 1))
@@ -685,7 +689,7 @@ def _encode_compare_mp4(
         reference = reference[:1].expand(int(generated.shape[1]), -1, -1, -1)
     return encode_compare_mp4(
         reference.unsqueeze(0),
-        generated,
+        copy_to_host(generated, path="validation_d2h"),
         fps=fps,
         layout="btchw",
         value_range="minus_one_one",
@@ -975,20 +979,20 @@ class CudaWanGenerationAdapter:
             import torch
         except ImportError as exc:
             raise BackendContractError("Wan inference requires torch") from exc
-        if not torch.cuda.is_available():
-            raise BackendContractError(
-                "Wan inference requires CUDA; inject an adapter for CPU contract tests"
-            )
         from .components import build_online_components
         from .distributed import initialize_torchrun
 
         self.config = config
         self.plan = plan
         self.family = str(config["model"]["family"])
+        accel = resolve_accelerator(
+            requested=None if self.family == "wan22_ti2v_5b" else "cuda",
+            require_accelerator=True,
+        )
         sp_size = int(config["distributed"]["sequence_parallel_size"])
-        self.topology = initialize_torchrun(sp_size)
+        self.topology = initialize_torchrun(sp_size, family=self.family)
         self.is_writer = self.topology.sp_rank == 0
-        self.device = torch.device("cuda", self.topology.local_rank)
+        self.device = accel.device(self.topology.local_rank)
         self.checkpoint_path = _checkpoint_file(config)
         self.checkpoint_id = _checkpoint_inventory_id(self.checkpoint_path)
         self.diffusion, self.text_encoder, self.vae, self.base_report = build_online_components(
@@ -1174,7 +1178,7 @@ class CudaWanGenerationAdapter:
             )
         self._loaded_role = role
         del payload, state, normalized
-        torch.cuda.empty_cache()
+        empty_cache(self.device)
 
     build_cases_returns_partition = True
 
@@ -1688,7 +1692,7 @@ class CudaWanGenerationAdapter:
                 .expand(-1, -1, int(self.config["model"]["frame_sequence_length"]))
                 .reshape(1, sequence)
             )
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            with autocast(self.device, dtype=torch.bfloat16):
                 flow = self.diffusion(
                     latents,
                     condition,
@@ -1815,7 +1819,7 @@ class CudaWanGenerationAdapter:
                         .expand(-1, -1, frame_sequence_length)
                         .reshape(1, chunk * frame_sequence_length)
                     )
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                with autocast(self.device, dtype=torch.bfloat16):
                     predicted = self.diffusion.forward_inference_window(
                         latents,
                         clean_history,
@@ -1909,8 +1913,7 @@ class CudaWanGenerationAdapter:
     ) -> GeneratedSample:
         import torch
 
-        generator = torch.Generator(device=self.device)
-        generator.manual_seed(case.noise_seed)
+        generator = make_generator(case.noise_seed, device=self.device)
         first, condition, camera, model_y = self._conditions(
             case, latent_frames=generation_pass.rollout_latent_frames
         )
@@ -1950,7 +1953,7 @@ class CudaWanGenerationAdapter:
             finite = torch.isfinite(decoded)
             all_finite = bool(finite.all().item())
             finite_fraction = (
-                1.0 if all_finite else float(finite.to(dtype=torch.float64).mean().item())
+                1.0 if all_finite else float(finite.sum().item()) / max(1, finite.numel())
             )
             if not all_finite:
                 raise BackendContractError("Wan VAE decode produced non-finite pixels")

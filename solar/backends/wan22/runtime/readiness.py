@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from solar.data.index import inventory, read_index, resolve_index_path
-from solar.errors import BackendContractError
+from solar.errors import BackendContractError, ConfigurationError
 
 from .assets import WanAssetLayout, is_placeholder_path
 
@@ -64,7 +64,7 @@ class ReadinessReport:
 
 
 def _dependency_versions(
-    *, online: bool, transformer: bool = True
+    *, online: bool, transformer: bool = True, accelerator_kind: str = "cuda"
 ) -> tuple[dict[str, str | None], list[ReadinessIssue]]:
     required = [
         ("torch", "torch"),
@@ -95,21 +95,37 @@ def _dependency_versions(
                 )
             )
     if transformer:
-        flash_available = any(
-            importlib.util.find_spec(name) is not None
-            for name in ("flash_attn", "flash_attn_interface")
-        )
-        versions["flash_attention"] = "available" if flash_available else None
-        if not flash_available:
-            issues.append(
-                ReadinessIssue(
-                    code="flash_attention_missing",
-                    message=(
-                        "FlashAttention is required for GPU training; "
-                        "the PyTorch attention fallback is for diagnostics only"
-                    ),
+        if accelerator_kind == "npu":
+            from solar.runtime.attention import npu_fusion_attention_available
+
+            npu_attn_available = npu_fusion_attention_available()
+            versions["npu_fusion_attention"] = "available" if npu_attn_available else None
+            if not npu_attn_available:
+                issues.append(
+                    ReadinessIssue(
+                        code="npu_attention_missing",
+                        message=(
+                            "torch_npu.npu_fusion_attention is required for NPU transformer "
+                            "execution"
+                        ),
+                    )
                 )
+        else:
+            flash_available = any(
+                importlib.util.find_spec(name) is not None
+                for name in ("flash_attn", "flash_attn_interface")
             )
+            versions["flash_attention"] = "available" if flash_available else None
+            if not flash_available:
+                issues.append(
+                    ReadinessIssue(
+                        code="flash_attention_missing",
+                        message=(
+                            "FlashAttention is required for GPU training; "
+                            "the PyTorch attention fallback is for diagnostics only"
+                        ),
+                    )
+                )
     return versions, issues
 
 
@@ -413,11 +429,43 @@ def _probe_cuda(issues: list[ReadinessIssue], *, required: bool) -> None:
         issues.append(ReadinessIssue("cuda_probe_failed", f"CUDA probe failed: {exc}"))
 
 
+def _probe_accelerator(issues: list[ReadinessIssue], *, required: bool, family: str) -> None:
+    if not required:
+        return
+    if family != "wan22_ti2v_5b":
+        _probe_cuda(issues, required=required)
+        return
+    from solar.runtime.accel import probe_accelerator
+
+    try:
+        probe = probe_accelerator()
+    except ConfigurationError as exc:
+        issues.append(ReadinessIssue("accelerator_invalid", str(exc)))
+        return
+    if not probe.available or probe.kind == "cpu":
+        code = probe.error_code or (
+            "cuda_unavailable" if probe.requested == "cuda" else "accelerator_unavailable"
+        )
+        message = probe.error_message or "CUDA or NPU is unavailable"
+        issues.append(ReadinessIssue(code, message))
+        return
+    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    if probe.device_count < local_world:
+        issues.append(
+            ReadinessIssue(
+                f"{probe.kind}_device_count",
+                f"visible {probe.kind.upper()} devices={probe.device_count}, "
+                f"LOCAL_WORLD_SIZE={local_world}",
+            )
+        )
+
+
 def probe_runtime(
     config: Mapping[str, Any],
     *,
     family: str,
     require_cuda: bool = False,
+    require_accelerator: bool | None = None,
     require_transformer_weights: bool = True,
     validate_index_contents: bool = True,
 ) -> ReadinessReport:
@@ -435,8 +483,21 @@ def probe_runtime(
         )
     )
     transformer = str(config.get("action", "")) != "preencode"
+    need_accelerator = bool(require_cuda if require_accelerator is None else require_accelerator)
+    accelerator_kind = "cuda"
+    if family == "wan22_ti2v_5b":
+        try:
+            from solar.runtime.accel import probe_accelerator
+
+            probe = probe_accelerator()
+        except ConfigurationError:
+            probe = None
+        if probe is not None and (probe.kind == "npu" or probe.requested == "npu"):
+            accelerator_kind = "npu"
     layout = WanAssetLayout.from_config(config)
-    dependencies, dependency_issues = _dependency_versions(online=online, transformer=transformer)
+    dependencies, dependency_issues = _dependency_versions(
+        online=online, transformer=transformer, accelerator_kind=accelerator_kind
+    )
     issues = list(dependency_issues)
     _check_assets(
         layout,
@@ -464,7 +525,10 @@ def probe_runtime(
         validate_contents=validate_index_contents,
     )
     _probe_inference_controls(config, issues)
-    _probe_cuda(issues, required=require_cuda)
+    if family == "wan22_ti2v_5b":
+        _probe_accelerator(issues, required=need_accelerator, family=family)
+    else:
+        _probe_cuda(issues, required=need_accelerator)
     return ReadinessReport(
         family=family,
         ready=not any(issue.severity == "error" for issue in issues),
@@ -486,13 +550,22 @@ def require_training_runtime(
 
     checkpoint = config.get("checkpoint", {})
     full_resume = isinstance(checkpoint, Mapping) and str(checkpoint.get("mode")) == "full_resume"
-    report = probe_runtime(
-        config,
-        family=family,
-        require_cuda=True,
-        require_transformer_weights=require_transformer_weights and not full_resume,
-        validate_index_contents=False,
-    )
+    if family == "wan22_ti2v_5b":
+        report = probe_runtime(
+            config,
+            family=family,
+            require_accelerator=True,
+            require_transformer_weights=require_transformer_weights and not full_resume,
+            validate_index_contents=False,
+        )
+    else:
+        report = probe_runtime(
+            config,
+            family=family,
+            require_cuda=True,
+            require_transformer_weights=require_transformer_weights and not full_resume,
+            validate_index_contents=False,
+        )
     report.require_ready()
     return report
 

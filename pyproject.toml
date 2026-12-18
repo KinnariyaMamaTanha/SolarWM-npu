@@ -33,6 +33,14 @@ wan = [
   "transformers==5.12.1",
   "peft==0.20.0",
 ]
+wan-npu = [
+  "diffusers==0.38.0",
+  "ftfy>=6.2",
+  "omegaconf>=2.3",
+  "regex>=2024.0",
+  "transformers==5.12.1",
+  "peft==0.20.0",
+]
 h3 = [
   "flash-attn==2.8.3",
   "imageio==2.37.4",
@@ -110,6 +118,7 @@ flash-attn = [{ requirement = "torch", match-runtime = true }]
 addopts = "-ra --strict-config --strict-markers --import-mode=importlib"
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["npu: requires Ascend NPU hardware", "cuda: requires NVIDIA CUDA hardware"]
 
 [tool.ruff]
 line-length = 100

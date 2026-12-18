@@ -280,10 +280,13 @@ def build_flowmap_schedule(
     torch = _torch()
     if num_inference_steps <= 0 or num_train_timesteps <= 0:
         raise ValueError("step counts must be positive")
+    is_npu = torch.device(device).type == "npu"
     normalized = torch.linspace(
-        1.0, 0.0, num_inference_steps + 1, dtype=torch.float64, device=device
+        1.0, 0.0, num_inference_steps + 1, dtype=torch.float64, device="cpu" if is_npu else device
     )
     raw = apply_timestep_shift(normalized, shift) * num_train_timesteps
+    if is_npu:
+        raw = raw.to(device=device, dtype=torch.float32)
     return raw[:-1].contiguous(), raw[1:].contiguous()
 
 

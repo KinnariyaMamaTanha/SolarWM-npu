@@ -4,10 +4,11 @@
 import logging
 
 import torch
-import torch.cuda.amp as amp
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
+
+from solar.runtime.accel import autocast, resolve_accelerator
 
 __all__ = [
     "Wan2_2_VAE",
@@ -903,9 +904,13 @@ class Wan2_2_VAE:
         dim_mult=[1, 2, 4, 4],
         temperal_downsample=[False, True, True],
         dtype=torch.float,
-        device="cuda",
+        device=None,
     ):
-
+        if device is None:
+            accel = resolve_accelerator()
+            device = (
+                accel.device(accel.module.current_device()) if accel.module is not None else "cpu"
+            )
         self.dtype = dtype
         self.device = device
 
@@ -1037,7 +1042,7 @@ class Wan2_2_VAE:
         try:
             if not isinstance(videos, list):
                 raise TypeError("videos should be a list")
-            with amp.autocast(dtype=self.dtype):
+            with autocast(videos[0].device if videos else self.device, dtype=self.dtype):
                 return [
                     self.model.encode(u.unsqueeze(0), self.scale).float().squeeze(0) for u in videos
                 ]
@@ -1049,7 +1054,7 @@ class Wan2_2_VAE:
         try:
             if not isinstance(zs, list):
                 raise TypeError("zs should be a list")
-            with amp.autocast(dtype=self.dtype):
+            with autocast(zs[0].device if zs else self.device, dtype=self.dtype):
                 return [
                     self.model.decode(u.unsqueeze(0), self.scale).float().clamp_(-1, 1).squeeze(0)
                     for u in zs

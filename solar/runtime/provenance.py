@@ -96,6 +96,7 @@ def build_launch_manifest(
     resolved_digest: str,
     route: str,
     repository: str | Path,
+    execution_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     reject_inline_secrets(config)
     runtime = config.get("runtime", {})
@@ -139,4 +140,6 @@ def build_launch_manifest(
         "metadata": dict(config.get("metadata", {})),
     }
     identity["launch_identity_digest"] = hashlib.blake2s(canonical_json(identity)).hexdigest()
+    if execution_policy is not None:
+        identity["execution_policy"] = dict(execution_policy)
     return identity

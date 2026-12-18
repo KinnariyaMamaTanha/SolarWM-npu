@@ -59,12 +59,30 @@ def flash_attention(
     deterministic:  bool. If True, slightly slower and uses more memory.
     dtype:          torch.dtype. Apply when dtype of q/k/v is not float16/bfloat16.
     """
+    if q.device.type == "npu":
+        from solar.runtime.attention import npu_attention
+
+        return npu_attention(
+            q=q,
+            k=k,
+            v=v,
+            q_lens=q_lens,
+            k_lens=k_lens,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            q_scale=q_scale,
+            causal=causal,
+            window_size=window_size,
+            deterministic=deterministic,
+            dtype=dtype,
+        )
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
     assert q.device.type == "cuda" and q.size(-1) <= 256
 
     # params
     b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype
+    query_lengths = None if q_lens is None else q_lens.tolist()
 
     def half(x):
         return x if x.dtype in half_dtypes else x.to(dtype)
@@ -112,7 +130,7 @@ def flash_attention(
             softmax_scale=softmax_scale,
             causal=causal,
             deterministic=deterministic,
-        )[0].unflatten(0, (b, lq))
+        )[0]
     else:
         assert FLASH_ATTN_2_AVAILABLE
         x = flash_attn.flash_attn_varlen_func(
@@ -132,9 +150,19 @@ def flash_attention(
             causal=causal,
             window_size=window_size,
             deterministic=deterministic,
-        ).unflatten(0, (b, lq))
+        )
 
     # output
+    if query_lengths is None or all(length == lq for length in query_lengths):
+        x = x.unflatten(0, (b, lq))
+    else:
+        # FlashAttention returns packed TND; restore zero-padded BSND queries.
+        x = torch.stack(
+            [
+                torch.nn.functional.pad(row, (0, 0, 0, 0, 0, lq - length))
+                for row, length in zip(x.split(query_lengths), query_lengths)
+            ]
+        )
     return x.type(out_dtype)
 
 
@@ -153,6 +181,23 @@ def attention(
     dtype=torch.bfloat16,
     fa_version=None,
 ):
+    if q.device.type == "npu":
+        from solar.runtime.attention import npu_attention
+
+        return npu_attention(
+            q=q,
+            k=k,
+            v=v,
+            q_lens=q_lens,
+            k_lens=k_lens,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            q_scale=q_scale,
+            causal=causal,
+            window_size=window_size,
+            deterministic=deterministic,
+            dtype=dtype,
+        )
     if FLASH_ATTN_2_AVAILABLE or FLASH_ATTN_3_AVAILABLE:
         return flash_attention(
             q=q,

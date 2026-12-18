@@ -449,8 +449,11 @@ def _t5(
         model_cls = T5Model
 
     # init model
-    with torch.device(device):
+    if torch.device(device).type == "npu":
         model = model_cls(**kwargs)
+    else:
+        with torch.device(device):
+            model = model_cls(**kwargs)
 
     # set device
     model = model.to(dtype=dtype, device=device)
@@ -493,7 +496,14 @@ class T5EncoderModel:
         shard_fn=None,
     ):
         if device is None:
-            device = torch.cuda.current_device()
+            from solar.runtime.accel import resolve_accelerator
+
+            accel = resolve_accelerator()
+            device = (
+                accel.device(accel.module.current_device())
+                if accel.module is not None
+                else torch.device("cpu")
+            )
         self.text_len = text_len
         self.dtype = dtype
         self.device = device

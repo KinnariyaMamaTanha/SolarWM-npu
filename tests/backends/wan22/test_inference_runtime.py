@@ -1545,7 +1545,10 @@ def test_cuda_adapter_admits_multiple_logical_dp_groups(
         sp_size=1,
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(wan_distributed, "initialize_torchrun", lambda _: topology)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        wan_distributed, "initialize_torchrun", lambda _, *, family="wan22_ti2v_5b": topology
+    )
     monkeypatch.setattr(inference, "_checkpoint_file", lambda _: checkpoint)
     movable = _Movable()
     monkeypatch.setattr(

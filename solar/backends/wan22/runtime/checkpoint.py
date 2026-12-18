@@ -18,6 +18,7 @@ from solar.checkpoint import (
     verify_checkpoint,
 )
 from solar.errors import BackendContractError
+from solar.runtime.accel import copy_to_host, get_device_rng_state, set_device_rng_state
 from solar.runtime.output_layout import checkpoint_model_dir
 from solar.runtime.safe_state import (
     decode_numpy_rng_state,
@@ -287,6 +288,8 @@ def _local_rank_runtime_state(reader: Any, device: Any) -> dict[str, Any]:
     if not callable(state_dict):
         raise BackendContractError("Wan checkpoint requires a stateful data reader")
     _, rank, world_size = _distributed_context()
+    device_type = torch.device(device).type
+    device_rng = get_device_rng_state(device)
     return {
         "schema": "solarwm.wan22.rank-runtime.v1",
         "rank": int(rank),
@@ -295,9 +298,10 @@ def _local_rank_runtime_state(reader: Any, device: Any) -> dict[str, Any]:
         "python_rng": encode_python_rng_state(random.getstate()),
         "numpy_rng": encode_numpy_rng_state(np.random.get_state()),
         "torch_cpu_rng": torch.get_rng_state().cpu(),
-        "torch_cuda_rng": (
-            torch.cuda.get_rng_state(device).cpu() if torch.device(device).type == "cuda" else None
-        ),
+        "device_rng_version": 1,
+        "accelerator_type": device_type,
+        "torch_device_rng": device_rng,
+        "torch_cuda_rng": device_rng if device_type == "cuda" else None,
     }
 
 
@@ -330,6 +334,31 @@ def _restore_rank_runtime_state(states: Any, *, reader: Any, device: Any) -> Non
         or int(selected.get("world_size", -1)) != world_size
     ):
         raise BackendContractError(f"Wan checkpoint runtime state for rank {rank} is invalid")
+    target_type = torch.device(device).type
+    if "accelerator_type" in selected:
+        saved_type = str(selected.get("accelerator_type"))
+        if saved_type not in {"cuda", "npu", "cpu"}:
+            raise BackendContractError("Wan checkpoint accelerator RNG type is invalid")
+        try:
+            version = int(selected.get("device_rng_version", -1))
+        except (TypeError, ValueError):
+            version = -1
+        if version != 1:
+            raise BackendContractError("Wan checkpoint device RNG version is invalid")
+    else:
+        saved_type = (
+            "cuda"
+            if (selected.get("torch_cuda_rng") is not None or target_type == "cuda")
+            else "cpu"
+        )
+    if saved_type != target_type and (
+        target_type in {"cuda", "npu"} or saved_type in {"cuda", "npu"}
+    ):
+        raise BackendContractError(
+            "Wan full resume requires matching accelerator RNG state: "
+            f"checkpoint={saved_type}, runtime={target_type}; use checkpoint.mode=weights_only "
+            "or standalone inference for cross-device weight loading"
+        )
     load_state_dict = getattr(reader, "load_state_dict", None)
     if not callable(load_state_dict):
         raise BackendContractError("Wan resume requires a stateful data reader")
@@ -345,16 +374,21 @@ def _restore_rank_runtime_state(states: Any, *, reader: Any, device: Any) -> Non
     ):
         raise BackendContractError("Wan checkpoint CPU RNG state is invalid")
     torch.set_rng_state(cpu_state)
-    cuda_state = selected.get("torch_cuda_rng")
-    if torch.device(device).type == "cuda":
+    if target_type in {"cuda", "npu"}:
+        device_state = (
+            selected.get("torch_device_rng")
+            if "torch_device_rng" in selected
+            else selected.get("torch_cuda_rng")
+        )
         if (
-            not isinstance(cuda_state, torch.Tensor)
-            or cuda_state.dtype != torch.uint8
-            or cuda_state.ndim != 1
-            or cuda_state.numel() == 0
+            not isinstance(device_state, torch.Tensor)
+            or device_state.device.type != "cpu"
+            or device_state.dtype != torch.uint8
+            or device_state.ndim != 1
+            or device_state.numel() == 0
         ):
-            raise BackendContractError("Wan checkpoint CUDA RNG state is invalid")
-        torch.cuda.set_rng_state(cuda_state, device)
+            raise BackendContractError("Wan checkpoint device RNG state is invalid")
+        set_device_rng_state(device_state, device)
 
 
 def _broadcast_text(value: str) -> str:
@@ -960,7 +994,10 @@ def _gather_full_state(module: Any, *, rank0_only: bool) -> Mapping[str, Any]:
     _, rank, _ = _distributed_context()
     if rank0_only and rank != 0:
         return {}
-    return {key: value.detach().cpu().clone() for key, value in module.state_dict().items()}
+    return {
+        key: copy_to_host(value.detach(), path="checkpoint_d2h").clone()
+        for key, value in module.state_dict().items()
+    }
 
 
 def _gather_full_optimizer(module: Any, optimizer: Any) -> Mapping[str, Any]:

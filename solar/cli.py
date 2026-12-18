@@ -24,6 +24,7 @@ from solar.data.sampling import (
     plan_fingerprint,
 )
 from solar.errors import SolarWMError
+from solar.runtime.accel import resolve_wan5b_execution_policy
 from solar.runtime.create_only import write_file_create_only
 from solar.runtime.images import probe_python_runtime
 from solar.runtime.output_layout import (
@@ -185,7 +186,14 @@ def _run_backend(args: argparse.Namespace) -> int:
     # loaded lazily below, so make the validated config authoritative before
     # that import rather than requiring a second launcher-only switch.
     runtime = resolved.values.get("runtime", {})
-    if route.family.startswith("wan22_"):
+    execution_policy = None
+    if route.family == "wan22_ti2v_5b":
+        execution_policy = resolve_wan5b_execution_policy(resolved.values)
+        if execution_policy["compile_flex_effective"]:
+            os.environ["SOLARWM_COMPILE_FLEX"] = "1"
+        else:
+            os.environ.pop("SOLARWM_COMPILE_FLEX", None)
+    elif route.family.startswith("wan22_"):
         if runtime.get("compile_flex") is True:
             os.environ["SOLARWM_COMPILE_FLEX"] = "1"
         else:
@@ -221,6 +229,7 @@ def _run_backend(args: argparse.Namespace) -> int:
             resolved_digest=resolved.resolved_digest,
             route=route.key,
             repository=Path(__file__).resolve().parents[1],
+            **({"execution_policy": execution_policy} if execution_policy is not None else {}),
         )
         _write_json(manifest, output_dir / "launch-manifest.json")
     operation = getattr(backend, args.command)

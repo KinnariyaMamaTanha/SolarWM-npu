@@ -27,6 +27,7 @@ from solar.data.sampling import SamplePlan
 from solar.data.transport import resolver_from_config
 from solar.errors import BackendContractError, DataContractError
 from solar.preencode import EncodedPayload, EncoderContract, write_shard
+from solar.runtime.accel import copy_to_device, copy_to_host, resolve_accelerator
 from solar.runtime.create_only import publish_directory_no_replace
 
 from ..codec import PreencodedProfile, validate_preencode_config
@@ -278,22 +279,23 @@ class CudaWanPreencodeProvider:
     """Heavy Wan VAE/UMT5 provider; transformer weights are never allocated."""
 
     def __init__(self, config: Mapping[str, Any], profile: PreencodedProfile) -> None:
-        try:
-            import torch
-        except ImportError as exc:
-            raise BackendContractError("Wan preencoding requires torch") from exc
-        if not torch.cuda.is_available():
-            raise BackendContractError(
-                "Wan preencoding requires CUDA; use an injected provider only for tests"
-            )
+        self.family = str(config["model"]["family"])
+        accel = resolve_accelerator(
+            requested=None if self.family == "wan22_ti2v_5b" else "cuda",
+            require_accelerator=True,
+        )
         from .assets import WanAssetLayout
         from .codec import Wan5BOnlineCodec, WanA14BOnlineCodec
         from .components import Wan5BVAE, WanA14BVAE, WanTextEncoder
 
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        torch.cuda.set_device(local_rank)
-        self.device = torch.device("cuda", local_rank)
-        self.family = str(config["model"]["family"])
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+        if local_world > accel.device_count or not 0 <= local_rank < accel.device_count:
+            raise BackendContractError(
+                f"Wan preencode local rank/world ({local_rank}, {local_world}) exceeds "
+                f"visible device count={accel.device_count}"
+            )
+        self.device = accel.bind(local_rank)
         layout = WanAssetLayout.from_config(config)
         text = WanTextEncoder(layout.text_encoder, layout.tokenizer).to(self.device)
         vae = (
@@ -331,7 +333,8 @@ class CudaWanPreencodeProvider:
             sample.plan.source_frame_indices,
             height=int(data["height"]),
             width=int(data["width"]),
-        ).to(self.device)
+        )
+        pixels = copy_to_device(pixels, self.device, path="preencode_h2d")
         camera = build_camera_tokens(
             sample.members["camera_member"],
             sample.plan.source_frame_indices,
@@ -350,18 +353,22 @@ class CudaWanPreencodeProvider:
             pixels=pixels.unsqueeze(0),
             captions=(sample.caption,),
             camera={
-                "viewmats": camera["viewmats"].unsqueeze(0).to(self.device),
-                "K": camera["K"].unsqueeze(0).to(self.device),
+                "viewmats": copy_to_device(
+                    camera["viewmats"].unsqueeze(0), self.device, path="preencode_h2d"
+                ),
+                "K": copy_to_device(camera["K"].unsqueeze(0), self.device, path="preencode_h2d"),
             },
         )
         values: dict[str, Any] = {
-            "latents": batch["latents"][0].detach().cpu(),
-            "prompt_embeds": batch["prompt_embeds"][0].detach().cpu(),
-            "camera_viewmats": batch["camera"]["viewmats"][0].detach().cpu(),
-            "camera_K": batch["camera"]["K"][0].detach().cpu(),
+            "latents": copy_to_host(batch["latents"][0].detach(), path="preencode_d2h"),
+            "prompt_embeds": copy_to_host(batch["prompt_embeds"][0].detach(), path="preencode_d2h"),
+            "camera_viewmats": copy_to_host(
+                batch["camera"]["viewmats"][0].detach(), path="preencode_d2h"
+            ),
+            "camera_K": copy_to_host(batch["camera"]["K"][0].detach(), path="preencode_d2h"),
         }
         if "i2v_y" in batch:
-            values["i2v_y"] = batch["i2v_y"][0].detach().cpu()
+            values["i2v_y"] = copy_to_host(batch["i2v_y"][0].detach(), path="preencode_d2h")
         validate_encoded_tensors(values, self.contract)
         serialized = save_safetensors(
             {
@@ -430,21 +437,35 @@ class _Coordinator:
     initialized_here: bool = False
 
     @classmethod
-    def create(cls) -> _Coordinator:
+    def create(cls, *, family: str = "wan22_ti2v_5b") -> _Coordinator:
         world = int(os.environ.get("WORLD_SIZE", "1"))
         if world == 1:
             return cls()
         try:
-            import torch
             import torch.distributed as dist
         except ImportError as exc:
             raise BackendContractError("distributed preencoding requires torch") from exc
-        if not torch.cuda.is_available():
-            raise BackendContractError("distributed Wan preencoding requires CUDA")
+        accel = resolve_accelerator(
+            requested=None if family == "wan22_ti2v_5b" else "cuda",
+            require_accelerator=True,
+        )
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+        if local_world > accel.device_count or not 0 <= local_rank < accel.device_count:
+            raise BackendContractError(
+                f"Wan preencode local rank/world ({local_rank}, {local_world}) exceeds "
+                f"visible device count={accel.device_count}"
+            )
+        accel.bind(local_rank)
         initialized_here = False
         if not dist.is_initialized():
-            dist.init_process_group(backend="nccl", init_method="env://")
+            dist.init_process_group(backend=accel.dist_backend, init_method="env://")
             initialized_here = True
+        elif str(dist.get_backend()).lower() != accel.dist_backend:
+            raise BackendContractError(
+                f"Wan preencode distributed backend {dist.get_backend()!r} does not match "
+                f"accelerator backend {accel.dist_backend!r}"
+            )
         return cls(dist.get_rank(), dist.get_world_size(), initialized_here)
 
     def broadcast(self, value: Any) -> Any:
@@ -710,7 +731,7 @@ def run_wan_preencode(
 
     family = str(config.get("model", {}).get("family", ""))
     profile = validate_preencode_config(config, expected_family=family)
-    coordinator = _Coordinator.create()
+    coordinator = _Coordinator.create(family=str(config["model"]["family"]))
     try:
         preflight_error: str | None = None
         physical_target: Path | None = None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,34 @@ from .loader import WeightLoadReport, build_camera_transformer
 from .scheduler import FlowMatchScheduler
 
 
-class WanTextEncoder:
+class _FrozenComponentOffload:
+    def configure_offload(self, target_device: Any, *, enabled: bool) -> None:
+        self._offload_enabled = bool(enabled)
+        self._offload_device = target_device
+        self._offload_depth = 0
+        if enabled:
+            self.module.to("cpu")
+
+    @contextmanager
+    def resident_on_device(self):
+        if not getattr(self, "_offload_enabled", False):
+            yield
+            return
+        if self._offload_depth == 0:
+            self.module.to(self._offload_device)
+        self._offload_depth += 1
+        try:
+            yield
+        finally:
+            self._offload_depth -= 1
+            if self._offload_depth == 0:
+                from solar.runtime.accel import empty_cache
+
+                self.module.to("cpu")
+                empty_cache(self._offload_device)
+
+
+class WanTextEncoder(_FrozenComponentOffload):
     """Frozen UMT5-XXL encoder with the model tokenization contract."""
 
     def __init__(self, weights: str | Path, tokenizer: str | Path) -> None:
@@ -53,17 +81,18 @@ class WanTextEncoder:
         return next(self.module.parameters()).device
 
     def __call__(self, prompts: Sequence[str]) -> Mapping[str, Any]:
-        ids, mask = self.tokenizer(list(prompts), return_mask=True, add_special_tokens=True)
-        ids = ids.to(self.device)
-        mask = mask.to(self.device)
-        sequence_lengths = mask.gt(0).sum(dim=1).long()
-        context = self.module(ids, mask)
-        for row, length in zip(context, sequence_lengths, strict=True):
-            row[length:] = 0.0
-        return {"prompt_embeds": context}
+        with self.resident_on_device():
+            ids, mask = self.tokenizer(list(prompts), return_mask=True, add_special_tokens=True)
+            ids = ids.to(self.device)
+            mask = mask.to(self.device)
+            sequence_lengths = mask.gt(0).sum(dim=1).long()
+            context = self.module(ids, mask)
+            for row, length in zip(context, sequence_lengths, strict=True):
+                row[length:] = 0.0
+            return {"prompt_embeds": context}
 
 
-class Wan5BVAE:
+class Wan5BVAE(_FrozenComponentOffload):
     """Frozen 48-channel Wan2.2 VAE with deterministic normalized moments."""
 
     mean = (
@@ -200,23 +229,39 @@ class Wan5BVAE:
     def encode(self, pixels_bcthw: Any) -> Any:
         import torch
 
-        encoded = [
-            self.module.encode(clip.unsqueeze(0), self._scale(clip)).float().squeeze(0)
-            for clip in pixels_bcthw
-        ]
-        return torch.stack(encoded, dim=0).permute(0, 2, 1, 3, 4)
+        with self.resident_on_device():
+            param = (
+                next(self.module.parameters(), None) if hasattr(self.module, "parameters") else None
+            )
+            target_dtype = param.dtype if param is not None else None
+            encoded = []
+            for clip in pixels_bcthw:
+                clip_in = (
+                    clip.to(dtype=target_dtype)
+                    if target_dtype is not None and clip.dtype != target_dtype
+                    else clip
+                )
+                encoded.append(
+                    self.module.encode(clip_in.unsqueeze(0), self._scale(clip_in))
+                    .float()
+                    .squeeze(0)
+                )
+            return torch.stack(encoded, dim=0).permute(0, 2, 1, 3, 4)
 
     def decode(self, latents_btchw: Any, *, use_cache: bool = False) -> Any:
         import torch
 
-        clips = latents_btchw.permute(0, 2, 1, 3, 4)
-        decode = self.module.cached_decode if use_cache else self.module.decode
-        output = []
-        for clip in clips:
-            with torch.autocast(device_type=clip.device.type, dtype=clip.dtype):
-                decoded = decode(clip.unsqueeze(0), self._scale(clip))
-            output.append(decoded.float().clamp_(-1, 1).squeeze(0))
-        return torch.stack(output, dim=0).permute(0, 2, 1, 3, 4)
+        from solar.runtime.accel import autocast
+
+        with self.resident_on_device():
+            clips = latents_btchw.permute(0, 2, 1, 3, 4)
+            decode = self.module.cached_decode if use_cache else self.module.decode
+            output = []
+            for clip in clips:
+                with autocast(clip.device, dtype=clip.dtype):
+                    decoded = decode(clip.unsqueeze(0), self._scale(clip))
+                output.append(decoded.float().clamp_(-1, 1).squeeze(0))
+            return torch.stack(output, dim=0).permute(0, 2, 1, 3, 4)
 
     def decode_streaming(
         self,
@@ -257,6 +302,8 @@ class Wan5BVAE:
 
         import torch
 
+        from solar.runtime.accel import autocast
+
         if latents_btchw.ndim != 5 or int(latents_btchw.shape[1]) <= 0:
             raise BackendContractError("Wan streaming VAE decode requires non-empty BTCHW latents")
         if int(latents_btchw.shape[0]) != 1:
@@ -270,22 +317,25 @@ class Wan5BVAE:
                 "Wan streaming VAE decode requires cache-aware decoder methods"
             )
 
-        clips = latents_btchw.permute(0, 2, 1, 3, 4)
-        for clip in clips:
-            clear_cache()
-            try:
-                for start in range(0, int(clip.shape[1]), chunk_latent_frames):
-                    chunk = clip[:, start : start + chunk_latent_frames].contiguous()
-                    with torch.autocast(device_type=chunk.device.type, dtype=chunk.dtype):
-                        decoded = cached_decode(chunk.unsqueeze(0), self._scale(chunk))
-                    if not bool(torch.isfinite(decoded).all().item()):
-                        raise BackendContractError(
-                            "Wan streaming VAE decode produced non-finite pixels"
-                        )
-                    yield (decoded.float().clamp_(-1, 1).permute(0, 2, 1, 3, 4).contiguous().cpu())
-                    del decoded
-            finally:
+        with self.resident_on_device():
+            clips = latents_btchw.permute(0, 2, 1, 3, 4)
+            for clip in clips:
                 clear_cache()
+                try:
+                    for start in range(0, int(clip.shape[1]), chunk_latent_frames):
+                        chunk = clip[:, start : start + chunk_latent_frames].contiguous()
+                        with autocast(chunk.device, dtype=chunk.dtype):
+                            decoded = cached_decode(chunk.unsqueeze(0), self._scale(chunk))
+                        if not bool(torch.isfinite(decoded).all().item()):
+                            raise BackendContractError(
+                                "Wan streaming VAE decode produced non-finite pixels"
+                            )
+                        yield (
+                            decoded.float().clamp_(-1, 1).permute(0, 2, 1, 3, 4).contiguous().cpu()
+                        )
+                        del decoded
+                finally:
+                    clear_cache()
 
 
 class WanA14BVAE:
@@ -423,7 +473,7 @@ class WanA14BVAE:
         return torch.stack(output, dim=0).permute(0, 2, 1, 3, 4)
 
 
-class WanDiffusion:
+class WanDiffusion(_FrozenComponentOffload):
     """Layout adapter around :class:`CausalWanModel`."""
 
     def __init__(
@@ -471,22 +521,25 @@ class WanDiffusion:
         cache_start: int = 0,
         cache_update_policy: str = "none",
     ) -> Any:
-        sequence_length = sequence_length or (self.frame_sequence_length * self.num_output_frames)
-        output = self.module(
-            noisy_btchw.permute(0, 2, 1, 3, 4),
-            t=timestep_tokens,
-            context=condition["prompt_embeds"],
-            y=i2v_y.permute(0, 2, 1, 3, 4) if i2v_y is not None else None,
-            y_camera=self._camera(camera),
-            seq_len=int(sequence_length),
-            kv_cache=kv_cache,
-            crossattn_cache=crossattn_cache,
-            current_start=int(current_start),
-            cache_start=int(cache_start),
-            cache_update_policy=str(cache_update_policy),
-            r=r_timestep_tokens,
-        )
-        return output.permute(0, 2, 1, 3, 4)
+        with self.resident_on_device():
+            sequence_length = sequence_length or (
+                self.frame_sequence_length * self.num_output_frames
+            )
+            output = self.module(
+                noisy_btchw.permute(0, 2, 1, 3, 4),
+                t=timestep_tokens,
+                context=condition["prompt_embeds"],
+                y=i2v_y.permute(0, 2, 1, 3, 4) if i2v_y is not None else None,
+                y_camera=self._camera(camera),
+                seq_len=int(sequence_length),
+                kv_cache=kv_cache,
+                crossattn_cache=crossattn_cache,
+                current_start=int(current_start),
+                cache_start=int(cache_start),
+                cache_update_policy=str(cache_update_policy),
+                r=r_timestep_tokens,
+            )
+            return output.permute(0, 2, 1, 3, 4)
 
     def forward_train_tf(
         self,
@@ -577,8 +630,8 @@ class WanDiffusion:
         """Recover ``x0`` from the Wan rectified-flow velocity.
 
         Preserve the frozen Wan wrapper's numerical contract: select sigma
-        from the shifted scheduler grid and perform the subtraction in FP64
-        before casting back to the model dtype.  In particular, legacy
+        from the shifted scheduler grid in FP64. Subtraction uses FP64 on
+        CPU/CUDA and FP32 on NPU before casting back to the model dtype. Legacy
         self-forcing inference supplies BF16 timestep tokens, so using the
         rounded token value directly as ``sigma * 1000`` changes the rollout.
         """
@@ -595,6 +648,26 @@ class WanDiffusion:
                 "Wan x0 reconstruction requires [batch, latent_frames] timesteps"
             )
         original_dtype = flow.dtype
+        if noisy.device.type == "npu":
+            schedule_timesteps = self.scheduler.timesteps.to(device="cpu", dtype=torch.float64)
+            schedule_sigmas = self.scheduler.sigmas.to(device="cpu", dtype=torch.float64)
+            timestep_ids = (
+                (
+                    schedule_timesteps.unsqueeze(0)
+                    - timestep.detach().to(device="cpu", dtype=torch.float64).flatten().unsqueeze(1)
+                )
+                .abs()
+                .argmin(dim=1)
+            )
+            sigma = schedule_sigmas[timestep_ids].to(device=noisy.device, dtype=torch.float32)
+            sigma = sigma.reshape(-1, 1, 1, 1)
+            flat_noisy = noisy.flatten(0, 1)
+            flat_flow = flow.flatten(0, 1)
+            return (
+                (flat_noisy.float() - sigma * flat_flow.float())
+                .to(original_dtype)
+                .unflatten(0, noisy.shape[:2])
+            )
         flat_noisy = noisy.flatten(0, 1).double()
         flat_flow = flow.flatten(0, 1).double()
         schedule_timesteps = self.scheduler.timesteps.to(device=noisy.device, dtype=torch.float64)

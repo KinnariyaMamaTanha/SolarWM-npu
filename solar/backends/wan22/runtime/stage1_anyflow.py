@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from solar.errors import BackendContractError
+from solar.runtime.accel import copy_to_device, resolve_accelerator
 from solar.runtime.randomness import model_init_seed
 from solar.training.ema import ShardedEMA
 from solar.training.engine import (
@@ -354,11 +355,12 @@ class Wan5BStage1AnyFlowRuntime(Wan5BStage1Runtime):
 
         batch = next(self.batches)
         camera = {
-            key: value.to(self.device, non_blocking=True) for key, value in batch["camera"].items()
+            key: copy_to_device(value, self.device, non_blocking=True, path="batch_h2d")
+            for key, value in batch["camera"].items()
         }
         if self.codec is None:
             raise BackendContractError("Wan Stage1 AnyFlow requires the online T5/VAE codec")
-        pixels = batch["pixels"].to(self.device, non_blocking=True)
+        pixels = copy_to_device(batch["pixels"], self.device, non_blocking=True, path="batch_h2d")
         encoded = self.codec.encode_batch(
             sample_ids=batch["sample_ids"],
             pixels=pixels,
@@ -452,7 +454,9 @@ def build_stage1_anyflow_runtime(config: Mapping[str, Any]) -> Wan5BStage1AnyFlo
 
     import torch
 
-    topology = initialize_torchrun(int(config["distributed"]["sequence_parallel_size"]))
+    topology = initialize_torchrun(
+        int(config["distributed"]["sequence_parallel_size"]), family="wan22_ti2v_5b"
+    )
     if int(topology.raw_world_size) != int(config["distributed"]["world_size"]):
         raise BackendContractError("Wan AnyFlow torchrun world size differs from config")
     checkpoint = config["checkpoint"]
@@ -460,13 +464,15 @@ def build_stage1_anyflow_runtime(config: Mapping[str, Any]) -> Wan5BStage1AnyFlo
     probe_runtime(
         config,
         family="wan22_ti2v_5b",
-        require_cuda=True,
+        require_accelerator=True,
         require_transformer_weights=not full_resume,
         validate_index_contents=False,
     ).require_ready()
     initialization_seed = model_init_seed("wan22_ti2v_5b", int(config["data"]["seed"]))
     torch.manual_seed(initialization_seed)
-    torch.cuda.manual_seed_all(initialization_seed)
+    accel = resolve_accelerator(require_accelerator=True)
+    device = accel.device(topology.local_rank)
+    accel.manual_seed_all(initialization_seed)
     if full_resume:
         diffusion = build_diffusion_architecture(config)
         text_encoder, vae = build_online_codec_components(config)
@@ -476,9 +482,13 @@ def build_stage1_anyflow_runtime(config: Mapping[str, Any]) -> Wan5BStage1AnyFlo
         }
     else:
         diffusion, text_encoder, vae, _ = build_online_components(config)
-    device = torch.device("cuda", topology.local_rank)
-    text_encoder.to(device)
-    vae.to(device)
+    offload_frozen = bool(config.get("runtime", {}).get("offload_frozen_components", False))
+    if offload_frozen:
+        text_encoder.configure_offload(device, enabled=True)
+        vae.configure_offload(device, enabled=True)
+    else:
+        text_encoder.to(device)
+        vae.to(device)
     diffusion.module.train().requires_grad_(True)
     diffusion.module = wrap_transformer_fsdp(diffusion.module, config, topology)
     optimizer_config = config["train"]["optimizer"]
@@ -519,7 +529,7 @@ def build_stage1_anyflow_runtime(config: Mapping[str, Any]) -> Wan5BStage1AnyFlo
     )
     stream_seed = int(config["data"]["seed"]) * 100003 + int(topology.dp_rank) * 1024
     torch.manual_seed(stream_seed)
-    torch.cuda.manual_seed_all(stream_seed)
+    accel.manual_seed_all(stream_seed)
     codec = Wan5BOnlineCodec(
         vae,
         text_encoder,
@@ -541,6 +551,7 @@ def build_stage1_anyflow_runtime(config: Mapping[str, Any]) -> Wan5BStage1AnyFlo
         topology=topology,
         negative_prompt_embeds=negative,
         initialization_receipt=initialization_receipt,
+        device=device,
     )
     if full_resume:
         restored = load_full_checkpoint(

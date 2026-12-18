@@ -50,6 +50,6 @@ def test_weights_only_loader_does_not_execute_reduce_payload(tmp_path: Path) -> 
     payload = tmp_path / "payload.pt"
     torch.save({"value": Payload()}, payload)
 
-    with pytest.raises(Exception, match="Weights only load failed"):
+    with pytest.raises(Exception, match=r"Weights only load failed|unsupported GLOBAL"):
         torch.load(payload, map_location="cpu", weights_only=True)
     assert not sentinel.exists()

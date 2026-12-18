@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from solar.errors import BackendContractError
+from solar.runtime.accel import copy_to_device, get_device_rng_state, resolve_accelerator
 from solar.runtime.distributed import gather_and_assert_sp_identity
 from solar.runtime.output_layout import validation_staging_root
 from solar.runtime.randomness import model_init_seed
@@ -98,8 +99,9 @@ def _rng_identity(device: Any) -> str:
     import torch
 
     cpu_state = torch.random.get_rng_state().numpy().tobytes()
-    cuda_state = torch.cuda.get_rng_state(device).cpu().numpy().tobytes()
-    return _digest(cpu_state, cuda_state)
+    dev_state = get_device_rng_state(device)
+    dev_bytes = dev_state.numpy().tobytes() if dev_state is not None else b""
+    return _digest(cpu_state, dev_bytes)
 
 
 class Wan5BStage0p5Runtime:
@@ -117,9 +119,8 @@ class Wan5BStage0p5Runtime:
         ema: ShardedEMA,
         topology: Any,
         initialization_receipt: Mapping[str, Any],
+        device: Any | None = None,
     ) -> None:
-        import torch
-
         self.config = config
         self.diffusion = diffusion
         self.codec = codec
@@ -133,9 +134,16 @@ class Wan5BStage0p5Runtime:
         self.initialization_id = str(self.initialization_receipt.get("initialization_id", ""))
         if not self.initialization_id:
             raise BackendContractError("Wan initialization receipt lacks an identity")
-        self.device = torch.device("cuda", topology.local_rank)
-        self._global_step = 0
         self.family = str(config["model"]["family"])
+        self.device = (
+            device
+            if device is not None
+            else resolve_accelerator(
+                requested=None if self.family == "wan22_ti2v_5b" else "cuda",
+                require_accelerator=True,
+            ).device(topology.local_rank)
+        )
+        self._global_step = 0
         self.checkpoint_id = self.initialization_id
 
     @property
@@ -152,18 +160,27 @@ class Wan5BStage0p5Runtime:
         internal_noise_seed = int(rng_identity[:16], 16)
         batch = next(self.batches)
         camera = {
-            key: value.to(self.device, non_blocking=True) for key, value in batch["camera"].items()
+            key: copy_to_device(value, self.device, non_blocking=True, path="batch_h2d")
+            for key, value in batch["camera"].items()
         }
         if bool(batch.get("preencoded", False)):
-            clean = batch["latents"].to(self.device, non_blocking=True)
-            prompt = {"prompt_embeds": batch["prompt_embeds"].to(self.device, non_blocking=True)}
+            clean = copy_to_device(
+                batch["latents"], self.device, non_blocking=True, path="batch_h2d"
+            )
+            prompt = {
+                "prompt_embeds": copy_to_device(
+                    batch["prompt_embeds"], self.device, non_blocking=True, path="batch_h2d"
+                )
+            }
             model_y = batch.get("i2v_y")
             if model_y is not None:
-                model_y = model_y.to(self.device, non_blocking=True)
+                model_y = copy_to_device(model_y, self.device, non_blocking=True, path="batch_h2d")
         else:
             if self.codec is None:
                 raise BackendContractError("online Wan batch reached a preencoded-only runtime")
-            pixels = batch["pixels"].to(self.device, non_blocking=True)
+            pixels = copy_to_device(
+                batch["pixels"], self.device, non_blocking=True, path="batch_h2d"
+            )
             encoded = self.codec.encode_batch(
                 sample_ids=batch["sample_ids"],
                 pixels=pixels,
@@ -403,7 +420,9 @@ def build_stage0p5_runtime(config: Mapping[str, Any]) -> Wan5BStage0p5Runtime:
 
     import torch
 
-    topology = initialize_torchrun(int(config["distributed"]["sequence_parallel_size"]))
+    topology = initialize_torchrun(
+        int(config["distributed"]["sequence_parallel_size"]), family=str(config["model"]["family"])
+    )
     declared_world = int(config["distributed"]["world_size"])
     if int(topology.raw_world_size) != declared_world:
         raise BackendContractError(
@@ -416,7 +435,7 @@ def build_stage0p5_runtime(config: Mapping[str, Any]) -> Wan5BStage0p5Runtime:
     readiness = probe_runtime(
         config,
         family=family,
-        require_cuda=True,
+        **({"require_accelerator": True} if family == "wan22_ti2v_5b" else {"require_cuda": True}),
         require_transformer_weights=not full_resume,
         validate_index_contents=False,
     )
@@ -424,7 +443,11 @@ def build_stage0p5_runtime(config: Mapping[str, Any]) -> Wan5BStage0p5Runtime:
 
     initialization_seed = model_init_seed(family, int(config["data"]["seed"]))
     torch.manual_seed(initialization_seed)
-    torch.cuda.manual_seed_all(initialization_seed)
+    accel = resolve_accelerator(
+        requested=None if family == "wan22_ti2v_5b" else "cuda", require_accelerator=True
+    )
+    device = accel.device(topology.local_rank)
+    accel.manual_seed_all(initialization_seed)
     preencoded = str(config["data"]["encoding"]) == "preencoded"
     # Preencoded training still needs the VAE/T5 path for online validation,
     # so both input modes construct the same codec assets.
@@ -438,15 +461,19 @@ def build_stage0p5_runtime(config: Mapping[str, Any]) -> Wan5BStage0p5Runtime:
     else:
         diffusion, text_encoder, vae, weights = build_online_components(config)
         initialization_receipt = weights.initialization_receipt()
-    device = torch.device("cuda", topology.local_rank)
-    text_encoder.to(device)
-    vae.to(device)
+    offload_frozen = bool(config.get("runtime", {}).get("offload_frozen_components", False))
+    if offload_frozen and family == "wan22_ti2v_5b":
+        text_encoder.configure_offload(device, enabled=True)
+        vae.configure_offload(device, enabled=True)
+    else:
+        text_encoder.to(device)
+        vae.to(device)
     diffusion.module.train().requires_grad_(True)
     diffusion.module = wrap_transformer_fsdp(diffusion.module, config, topology)
 
     stream_seed = int(config["data"]["seed"]) * 100003 + int(topology.dp_rank) * 1024
     torch.manual_seed(stream_seed)
-    torch.cuda.manual_seed_all(stream_seed)
+    accel.manual_seed_all(stream_seed)
     optimizer_config = config["train"]["optimizer"]
     optimizer = torch.optim.AdamW(
         diffusion.module.parameters(),
@@ -517,6 +544,7 @@ def build_stage0p5_runtime(config: Mapping[str, Any]) -> Wan5BStage0p5Runtime:
         ema=ema,
         topology=topology,
         initialization_receipt=initialization_receipt,
+        device=device,
     )
     if isinstance(checkpoint, Mapping) and str(checkpoint.get("mode")) == "full_resume":
         from .checkpoint import load_full_checkpoint

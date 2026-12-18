@@ -45,6 +45,12 @@ class _SPState:
 _STATE = _SPState()
 
 
+def reset_sequence_parallel_state() -> None:
+    """Forget process groups and cached lengths after their owner tears down."""
+    global _STATE
+    _STATE = _SPState()
+
+
 def build_sp_hybrid_fsdp_group_ranks(
     *,
     world_size: int,
@@ -109,6 +115,7 @@ def init_sequence_parallel(
     *,
     fsdp_over_raw_world: bool = False,
     fsdp_hybrid_shard: bool = False,
+    backend: str | None = None,
 ) -> _SPState:
     """Create SP and DP process groups after torch.distributed init."""
     global _STATE
@@ -164,40 +171,58 @@ def init_sequence_parallel(
     fsdp_shard_group_ranks: Sequence[int] = ()
     fsdp_replica_group_ranks: Sequence[int] = ()
 
-    # Every rank must create groups in identical order.
-    for dp_idx in range(dp_world_size):
-        ranks = list(range(dp_idx * sp_size, (dp_idx + 1) * sp_size))
-        group = dist.new_group(ranks=ranks, backend="nccl")
-        if rank in ranks:
-            sp_group = group
-            sp_group_ranks = tuple(ranks)
+    selected_backend = backend or dist.get_backend() or "nccl"
+    created_groups = []
 
-    for sp_idx in range(sp_size):
-        ranks = list(range(sp_idx, world_size, sp_size))
-        group = dist.new_group(ranks=ranks, backend="nccl")
+    def new_group(ranks):
+        group = dist.new_group(ranks=list(ranks), backend=selected_backend)
         if rank in ranks:
-            dp_group = group
-            dp_group_ranks = tuple(ranks)
+            created_groups.append(group)
+        return group
 
-    if fsdp_hybrid_shard:
-        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
-        shard_groups, replica_groups = build_sp_hybrid_fsdp_group_ranks(
-            world_size=world_size,
-            local_world_size=local_world_size,
-            sp_size=sp_size,
-        )
-        for ranks in shard_groups:
-            group = dist.new_group(ranks=list(ranks), backend="nccl")
+    try:
+        # Every rank must create groups in identical order.
+        for dp_idx in range(dp_world_size):
+            ranks = list(range(dp_idx * sp_size, (dp_idx + 1) * sp_size))
+            group = new_group(ranks)
             if rank in ranks:
-                fsdp_shard_group = group
-                fsdp_shard_group_ranks = ranks
-        for ranks in replica_groups:
-            group = dist.new_group(ranks=list(ranks), backend="nccl")
+                sp_group = group
+                sp_group_ranks = tuple(ranks)
+
+        for sp_idx in range(sp_size):
+            ranks = list(range(sp_idx, world_size, sp_size))
+            group = new_group(ranks)
             if rank in ranks:
-                fsdp_replica_group = group
-                fsdp_replica_group_ranks = ranks
-        assert fsdp_shard_group is not None
-        assert fsdp_replica_group is not None
+                dp_group = group
+                dp_group_ranks = tuple(ranks)
+
+        if fsdp_hybrid_shard:
+            local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+            shard_groups, replica_groups = build_sp_hybrid_fsdp_group_ranks(
+                world_size=world_size,
+                local_world_size=local_world_size,
+                sp_size=sp_size,
+            )
+            for ranks in shard_groups:
+                group = new_group(ranks)
+                if rank in ranks:
+                    fsdp_shard_group = group
+                    fsdp_shard_group_ranks = ranks
+            for ranks in replica_groups:
+                group = new_group(ranks)
+                if rank in ranks:
+                    fsdp_replica_group = group
+                    fsdp_replica_group_ranks = ranks
+            assert fsdp_shard_group is not None
+            assert fsdp_replica_group is not None
+    except Exception:
+        for group in reversed(created_groups):
+            try:
+                dist.destroy_process_group(group)
+            except Exception:
+                pass
+        reset_sequence_parallel_state()
+        raise
 
     assert sp_group is not None
     assert dp_group is not None
@@ -303,7 +328,17 @@ def register_sequence_parallel_sequence_length(local_length: int) -> tuple[int, 
         state.sequence_lengths = (local_length,)
         return state.sequence_lengths
     assert state.sp_group is not None
-    value = torch.tensor([local_length], dtype=torch.int64, device="cuda")
+    from solar.runtime.accel import resolve_accelerator
+
+    backend = str(dist.get_backend(state.sp_group)).lower()
+    device = (
+        torch.device("cpu")
+        if backend == "gloo"
+        else resolve_accelerator(
+            requested="npu" if backend == "hccl" else "cuda", require_accelerator=True
+        ).device(int(os.environ.get("LOCAL_RANK", "0")))
+    )
+    value = torch.tensor([local_length], dtype=torch.int64, device=device)
     gathered = [torch.empty_like(value) for _ in range(state.sp_size)]
     dist.all_gather(gathered, value, group=state.sp_group)
     state.sequence_lengths = tuple(int(item.item()) for item in gathered)

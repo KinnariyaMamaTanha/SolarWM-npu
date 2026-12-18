@@ -176,6 +176,11 @@ def _validate_transport(data: Mapping[str, Any]) -> None:
 
 def _validate_runtime_caches(config: Mapping[str, Any]) -> None:
     runtime = _mapping(config, "runtime")
+    if "offload_frozen_components" in runtime:
+        _require(
+            isinstance(runtime["offload_frozen_components"], bool),
+            "runtime.offload_frozen_components must be a boolean",
+        )
     transport = _mapping(_mapping(config, "data"), "transport")
     is_gcs = str(transport.get("kind", "")).strip().lower() == "gcs"
     data_cache_dir = runtime.get("data_cache_dir")
@@ -427,7 +432,13 @@ def _validate_optimizer(train: Mapping[str, Any], route: Route) -> None:
 def _validate_ema(train: Mapping[str, Any], route: Route) -> None:
     ema = _mapping(train, "ema")
     _require(bool(ema.get("enabled")), "train.ema.enabled must be true")
-    _require(str(ema.get("device", "")) == "cuda", "train.ema.device must be cuda")
+    if route.family == WAN_TI2V_5B:
+        _require(
+            str(ema.get("device", "")) in {"cuda", "auto"},
+            "train.ema.device must be cuda or auto",
+        )
+    else:
+        _require(str(ema.get("device", "")) == "cuda", "train.ema.device must be cuda")
     _require(str(ema.get("dtype", "")) == "float32", "train.ema.dtype must be float32")
     _require(bool(ema.get("sharded")), "train.ema.sharded must be true")
     if route.stage == "stage2":

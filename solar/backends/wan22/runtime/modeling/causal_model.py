@@ -10,7 +10,14 @@
 # sequence-parallel paths the causal routes need.
 from .attention import attention
 from .camera_prope import prope_qkv, prope_qkv_separate
-from .model import WanRMSNorm, WanLayerNorm, WanCrossAttention, rope_params, sinusoidal_embedding_1d
+from .model import (
+    WanRMSNorm,
+    WanLayerNorm,
+    WanCrossAttention,
+    rope_params,
+    sinusoidal_embedding_1d,
+    prepare_rope_freqs,
+)
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 from ..camera import normalize_camera_translation_transform
@@ -19,46 +26,76 @@ import torch
 import copy
 import math
 import os
+import importlib.util
+from dataclasses import dataclass
+from solar.runtime.attention import (
+    AttentionSegment,
+    normalize_attention_segments,
+    segmented_attention,
+)
 
-# Lazily-imported FlexAttention symbols. Some torch builds don't ship
-# torch.nn.attention.flex_attention; we only require it when stage1 TF mode
-# is actually used (the inference / KV-cache path doesn't need it).
-try:
+_HAS_FLEX_ATTENTION: bool = (
+    importlib.util.find_spec("torch.nn.attention.flex_attention") is not None
+)
+_FLEX_ATTENTION_OPS_CACHE = {}
+
+
+def _get_flex_attention_ops(*, device_type: str):
+    if device_type == "npu":
+        raise RuntimeError("FlexAttention is disabled on Ascend NPU; use segmented attention")
     from torch.nn.attention.flex_attention import (
         BlockMask,
         create_block_mask,
         flex_attention,
     )
 
-    _HAS_FLEX_ATTENTION = True
-    # Use static FlexAttention compilation. Cache-free validation
-    # grows the active window through 80 distinct shapes, and also exercises
-    # both the normal and PRoPE attention branches. PyTorch's default cache
-    # limit of 8 silently falls back to dense SDPA after the eighth variant,
-    # which is an OOM at 60 seconds. Dynamic shapes are not supported by the
-    # torch 2.5 FlexAttention lowering, so retain static kernels and explicitly
-    # budget enough variants for the complete rollout.
-    if os.environ.get("SOLARWM_COMPILE_FLEX", "0") in {"1", "true", "yes"}:
-        cache_limit = int(os.environ.get("SOLARWM_FLEX_CACHE_SIZE_LIMIT", "256"))
-        accumulated_limit = int(os.environ.get("SOLARWM_FLEX_ACCUMULATED_CACHE_SIZE_LIMIT", "512"))
-        if cache_limit < 160:
-            raise ValueError(
-                "SOLARWM_FLEX_CACHE_SIZE_LIMIT must be >=160 for 80-window "
-                f"Stage1 validation, got {cache_limit}"
-            )
-        if accumulated_limit < cache_limit:
-            raise ValueError(
-                "SOLARWM_FLEX_ACCUMULATED_CACHE_SIZE_LIMIT must be >= "
-                f"SOLARWM_FLEX_CACHE_SIZE_LIMIT, got {accumulated_limit} < {cache_limit}"
-            )
+    compile_enabled = os.environ.get("SOLARWM_COMPILE_FLEX", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    cache_limit = int(os.environ.get("SOLARWM_FLEX_CACHE_SIZE_LIMIT", "256"))
+    accumulated_limit = int(os.environ.get("SOLARWM_FLEX_ACCUMULATED_CACHE_SIZE_LIMIT", "512"))
+    if cache_limit < 160:
+        raise ValueError("SOLARWM_FLEX_CACHE_SIZE_LIMIT must be >=160")
+    if accumulated_limit < cache_limit:
+        raise ValueError(
+            "SOLARWM_FLEX_ACCUMULATED_CACHE_SIZE_LIMIT must be >= SOLARWM_FLEX_CACHE_SIZE_LIMIT"
+        )
+    key = (device_type, compile_enabled, cache_limit, accumulated_limit)
+    if compile_enabled:
+        # Static kernels need room for all 80 windows and both camera branches.
         torch._dynamo.config.cache_size_limit = cache_limit
         torch._dynamo.config.accumulated_cache_size_limit = accumulated_limit
-        flex_attention = torch.compile(flex_attention, dynamic=False)
-except ImportError:  # pragma: no cover
-    BlockMask = None
-    create_block_mask = None
-    flex_attention = None
-    _HAS_FLEX_ATTENTION = False
+    if key not in _FLEX_ATTENTION_OPS_CACHE:
+        op = torch.compile(flex_attention, dynamic=False) if compile_enabled else flex_attention
+        _FLEX_ATTENTION_OPS_CACHE[key] = (BlockMask, create_block_mask, op)
+    return _FLEX_ATTENTION_OPS_CACHE[key]
+
+
+@dataclass(frozen=True)
+class SegmentedBlockMask:
+    segments: tuple[AttentionSegment, ...]
+    valid_length: int
+    padded_length: int
+    strategy: str = "segmented"
+    device_type: str = "npu"
+
+
+def _run_segmented_block_mask_attention(q, k, v, mask: SegmentedBlockMask, *, recompute_kv=True):
+    valid_len = mask.valid_length
+    assert q.shape[1] == k.shape[1] == v.shape[1] == valid_len + mask.padded_length
+    valid_out = segmented_attention(
+        q[:, :valid_len],
+        k[:, :valid_len],
+        v[:, :valid_len],
+        mask.segments,
+        recompute_kv=recompute_kv,
+    )
+    if mask.padded_length > 0:
+        return torch.cat([valid_out, v[:, valid_len:]], dim=1)
+    return valid_out
+
 
 from ..sequence_parallel import (
     get_sp_rank,
@@ -120,6 +157,16 @@ def echorope_apply(
     copied through unrotated.
     """
     n, c = x.size(2), x.size(3) // 2
+    real_rotation = x.device.type == "npu" or not freqs.is_complex()
+    if real_rotation:
+        freqs_cos, freqs_sin = (
+            (freqs.real.float(), freqs.imag.float())
+            if freqs.is_complex()
+            else (freqs[..., 0].float(), freqs[..., 1].float())
+        )
+        splits = [c - 2 * (c // 3), c // 3, c // 3]
+        freqs_cos = freqs_cos.split(splits, dim=1)
+        freqs_sin = freqs_sin.split(splits, dim=1)
     freqs_t, freqs_h, freqs_w = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
 
     if frame_indices is not None:
@@ -172,6 +219,28 @@ def echorope_apply(
                     f"EchoRoPE temporal indices [{min_idx}, {max_idx}] are "
                     f"outside RoPE table length {freqs_t.shape[0]}"
                 )
+
+        if real_rotation:
+            if valid_len > 0:
+                cos_i, sin_i = [
+                    torch.cat(
+                        [
+                            table[0][temporal_idx].view(f, 1, 1, -1).expand(f, h, w, -1),
+                            table[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                            table[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+                        ],
+                        dim=-1,
+                    ).reshape(seq_len, 1, c)[seq_offset : seq_offset + valid_len]
+                    for table in (freqs_cos, freqs_sin)
+                ]
+                x_re, x_im = x[i, :valid_len].float().reshape(valid_len, n, -1, 2).unbind(-1)
+                out_re = x_re * cos_i - x_im * sin_i
+                out_im = x_re * sin_i + x_im * cos_i
+                x_i = torch.stack((out_re, out_im), dim=-1).flatten(2)
+            else:
+                x_i = x[i, :0].float()
+            output.append(torch.cat([x_i, x[i, valid_len:].float()]))
+            continue
 
         freqs_i_full = torch.cat(
             [
@@ -249,6 +318,7 @@ def _build_direct_block_mask(*, padded_total, device, mask_mod, iter_q_segments)
     O(num_blocks^2)
     boolean matrix is needed before moving compact metadata to the GPU.
     """
+    BlockMask, _, _ = _get_flex_attention_ops(device_type=torch.device(device).type)
     block_size = _FLEX_BLOCK_SIZE
     num_blocks = math.ceil(padded_total / block_size)
     kv_starts = torch.arange(num_blocks, dtype=torch.int64) * block_size
@@ -326,15 +396,14 @@ def _iter_single_sequence_segments(
         cursor = segment_end
 
 
-def build_teacher_forcing_block_mask(
+def teacher_forcing_attention_segments(
     *,
     num_frames: int,
     frame_seqlen: int,
     num_frame_per_block: int,
-    device: torch.device | str,
     max_prior_clean_chunks=None,
     sink_size: int = 0,
-):
+) -> tuple[tuple[AttentionSegment, ...], int, int]:
     """Chunkwise-causal teacher-forcing mask for ``[clean | noisy]`` tokens.
 
     With an explicit sink, both halves reproduce the streaming cache geometry:
@@ -343,12 +412,6 @@ def build_teacher_forcing_block_mask(
     Noisy chunk ``i`` never sees clean chunk ``i``, so the target cannot leak.
     ``sink_size`` is measured in latent frames and must contain whole chunks.
     """
-    if not _HAS_FLEX_ATTENTION:
-        raise RuntimeError(
-            "build_teacher_forcing_block_mask requires torch.nn.attention.flex_attention; "
-            "install a torch >= 2.5 build."
-        )
-
     total_length = num_frames * frame_seqlen * 2
     # FlexAttention compiles sparse masks at block_size=128, so Q/K/V length
     # must be a multiple of 128. Pad tokens only see themselves via eye_mask.
@@ -384,35 +447,6 @@ def build_teacher_forcing_block_mask(
                 f"[0, {default_max_prior}] for a {num_chunks}-chunk window, "
                 f"got {max_prior_clean_chunks}"
             )
-
-    def attention_mask(b, h, q_idx, kv_idx):
-        is_clean = q_idx < clean_ends
-        clean_chunk = q_idx // attention_block_size
-        first_clean_chunk = torch.clamp(clean_chunk - max_prior_clean_chunks, min=0)
-        if sink_tokens > 0:
-            recent_clean = (kv_idx >= first_clean_chunk * attention_block_size) & (
-                kv_idx < (clean_chunk + 1) * attention_block_size
-            )
-            visible_clean_sink = (kv_idx < sink_tokens) & (
-                kv_idx < (clean_chunk + 1) * attention_block_size
-            )
-            clean_mask = is_clean & (visible_clean_sink | recent_clean)
-        else:
-            # Without sink tokens, clean queries attend to all preceding clean keys.
-            clean_mask = is_clean & (kv_idx < (clean_chunk + 1) * attention_block_size)
-
-        is_noisy = (q_idx >= clean_ends) & (q_idx < total_length)
-        noisy_chunk = (q_idx - clean_ends) // attention_block_size
-        first_prior_chunk = torch.clamp(noisy_chunk - max_prior_clean_chunks, min=0)
-        prior_clean = (kv_idx >= first_prior_chunk * attention_block_size) & (
-            kv_idx < noisy_chunk * attention_block_size
-        )
-        prior_sink = (kv_idx < sink_tokens) & (kv_idx < noisy_chunk * attention_block_size)
-        noisy_start = clean_ends + noisy_chunk * attention_block_size
-        own_noisy = (kv_idx >= noisy_start) & (kv_idx < noisy_start + attention_block_size)
-        noise_mask = is_noisy & (prior_sink | prior_clean | own_noisy)
-        eye_mask = q_idx == kv_idx
-        return eye_mask | clean_mask | noise_mask
 
     def iter_q_segments(q_start, q_end):
         cursor = q_start
@@ -462,23 +496,19 @@ def build_teacher_forcing_block_mask(
             yield cursor, segment_end, intervals
             cursor = segment_end
 
-    block_mask = _build_direct_block_mask(
-        padded_total=total_length + padded_length,
-        device=device,
-        mask_mod=attention_mask,
-        iter_q_segments=iter_q_segments,
+    segments = normalize_attention_segments(
+        iter_q_segments(0, total_length), q_len=total_length, kv_len=total_length
     )
-    return block_mask, padded_length
+    return segments, total_length, padded_length
 
 
-def build_inference_window_block_mask(
+def inference_window_attention_segments(
     *,
     num_clean_frames: int,
     num_noisy_frames: int,
     frame_seqlen: int,
     num_frame_per_block: int,
-    device: torch.device | str,
-):
+) -> tuple[tuple[AttentionSegment, ...], int, int]:
     """Cache-free chunk inference mask: standard chunk-causal lower-triangular.
 
     Token layout: [clean_history (Fc frames) | noisy_chunk (Fn frames)] —
@@ -497,22 +527,9 @@ def build_inference_window_block_mask(
 
     Right-pads to a multiple of 128 for FlexAttention.
     """
-    if not _HAS_FLEX_ATTENTION:
-        raise RuntimeError(
-            "build_inference_window_block_mask requires torch.nn.attention.flex_attention; "
-            "install a torch >= 2.5 build."
-        )
-
     total_length = (num_clean_frames + num_noisy_frames) * frame_seqlen
     padded_length = math.ceil(total_length / 128) * 128 - total_length
     attention_block_size = frame_seqlen * num_frame_per_block
-
-    def attention_mask(b, h, q_idx, kv_idx):
-        valid_q = q_idx < total_length
-        chunk_index = q_idx // attention_block_size
-        causal = kv_idx < torch.clamp((chunk_index + 1) * attention_block_size, max=total_length)
-        eye_mask = q_idx == kv_idx  # covers right-padding rows
-        return eye_mask | (valid_q & causal)
 
     num_chunks = math.ceil(total_length / attention_block_size)
 
@@ -525,13 +542,162 @@ def build_inference_window_block_mask(
             max_prior_chunks=max(0, num_chunks - 1),
         )
 
+    segments = normalize_attention_segments(
+        iter_q_segments(0, total_length), q_len=total_length, kv_len=total_length
+    )
+    return segments, total_length, padded_length
+
+
+def _block_mask_from_segments(
+    segments, total_length, padded_length, *, device, strategy, mask_mod=None
+):
+    dev_type = torch.device(device).type
+    resolved_strategy = strategy or ("segmented" if dev_type == "npu" else "flex")
+    if resolved_strategy == "segmented":
+        return SegmentedBlockMask(
+            segments=segments,
+            valid_length=total_length,
+            padded_length=padded_length,
+            device_type=dev_type,
+        ), padded_length
+    if resolved_strategy != "flex":
+        raise ValueError(f"Unknown attention strategy: {resolved_strategy!r}")
+    if dev_type == "npu":
+        _get_flex_attention_ops(device_type=dev_type)
+    if not _HAS_FLEX_ATTENTION:
+        raise RuntimeError("Masked causal attention requires torch.nn.attention.flex_attention")
+
+    if mask_mod is None:
+        # Dynamo cannot unpack frozen dataclasses inside a traced mask predicate.
+        mask_segments = tuple(
+            (int(start), int(end), tuple((int(left), int(right)) for left, right in intervals))
+            for start, end, intervals in segments
+        )
+
+        def attention_mask(b, h, q_idx, kv_idx):
+            visible = q_idx == kv_idx
+            for start, end, intervals in mask_segments:
+                for kv_start, kv_end in intervals:
+                    visible = visible | (
+                        (q_idx >= start) & (q_idx < end) & (kv_idx >= kv_start) & (kv_idx < kv_end)
+                    )
+            return visible
+
+        mask_mod = attention_mask
+
+    def iter_q_segments(q_start, q_end):
+        for start, end, intervals in segments:
+            if start < q_end and q_start < end:
+                yield max(start, q_start), min(end, q_end), intervals
+        if q_end > total_length:
+            yield max(q_start, total_length), q_end, ()
+
     block_mask = _build_direct_block_mask(
         padded_total=total_length + padded_length,
         device=device,
-        mask_mod=attention_mask,
+        mask_mod=mask_mod,
         iter_q_segments=iter_q_segments,
     )
     return block_mask, padded_length
+
+
+def build_teacher_forcing_block_mask(
+    *,
+    num_frames: int,
+    frame_seqlen: int,
+    num_frame_per_block: int,
+    device: torch.device | str,
+    max_prior_clean_chunks=None,
+    sink_size: int = 0,
+    strategy: str | None = None,
+):
+    segments, total_length, padded_length = teacher_forcing_attention_segments(
+        num_frames=num_frames,
+        frame_seqlen=frame_seqlen,
+        num_frame_per_block=num_frame_per_block,
+        max_prior_clean_chunks=max_prior_clean_chunks,
+        sink_size=sink_size,
+    )
+    clean_ends = num_frames * frame_seqlen
+    attention_block_size = frame_seqlen * num_frame_per_block
+    sink_tokens = int(sink_size) * frame_seqlen
+    max_prior_clean_chunks = (
+        max(0, num_frames // num_frame_per_block - 1)
+        if max_prior_clean_chunks is None
+        else int(max_prior_clean_chunks)
+    )
+
+    def attention_mask(b, h, q_idx, kv_idx):
+        is_clean = q_idx < clean_ends
+        clean_chunk = q_idx // attention_block_size
+        first_clean_chunk = torch.clamp(clean_chunk - max_prior_clean_chunks, min=0)
+        if sink_tokens > 0:
+            recent_clean = (kv_idx >= first_clean_chunk * attention_block_size) & (
+                kv_idx < (clean_chunk + 1) * attention_block_size
+            )
+            visible_clean_sink = (kv_idx < sink_tokens) & (
+                kv_idx < (clean_chunk + 1) * attention_block_size
+            )
+            clean_mask = is_clean & (visible_clean_sink | recent_clean)
+        else:
+            # Without sink tokens, clean queries attend to all preceding clean keys.
+            clean_mask = is_clean & (kv_idx < (clean_chunk + 1) * attention_block_size)
+
+        is_noisy = (q_idx >= clean_ends) & (q_idx < total_length)
+        noisy_chunk = (q_idx - clean_ends) // attention_block_size
+        first_prior_chunk = torch.clamp(noisy_chunk - max_prior_clean_chunks, min=0)
+        prior_clean = (kv_idx >= first_prior_chunk * attention_block_size) & (
+            kv_idx < noisy_chunk * attention_block_size
+        )
+        prior_sink = (kv_idx < sink_tokens) & (kv_idx < noisy_chunk * attention_block_size)
+        noisy_start = clean_ends + noisy_chunk * attention_block_size
+        own_noisy = (kv_idx >= noisy_start) & (kv_idx < noisy_start + attention_block_size)
+        noise_mask = is_noisy & (prior_sink | prior_clean | own_noisy)
+        eye_mask = q_idx == kv_idx
+        return eye_mask | clean_mask | noise_mask
+
+    return _block_mask_from_segments(
+        segments,
+        total_length,
+        padded_length,
+        device=device,
+        strategy=strategy,
+        mask_mod=attention_mask,
+    )
+
+
+def build_inference_window_block_mask(
+    *,
+    num_clean_frames: int,
+    num_noisy_frames: int,
+    frame_seqlen: int,
+    num_frame_per_block: int,
+    device: torch.device | str,
+    strategy: str | None = None,
+):
+    segments, total_length, padded_length = inference_window_attention_segments(
+        num_clean_frames=num_clean_frames,
+        num_noisy_frames=num_noisy_frames,
+        frame_seqlen=frame_seqlen,
+        num_frame_per_block=num_frame_per_block,
+    )
+    attention_block_size = frame_seqlen * num_frame_per_block
+
+    def attention_mask(b, h, q_idx, kv_idx):
+        valid_q = q_idx < total_length
+        chunk_index = q_idx // attention_block_size
+        causal = kv_idx < torch.clamp((chunk_index + 1) * attention_block_size, max=total_length)
+        eye_mask = q_idx == kv_idx  # covers right-padding rows
+        return eye_mask | (valid_q & causal)
+
+    return _block_mask_from_segments(
+        segments,
+        total_length,
+        padded_length,
+        device=device,
+        strategy=strategy,
+        mask_mod=attention_mask,
+    )
 
 
 class CausalWanSelfAttention(nn.Module):
@@ -933,10 +1099,6 @@ class CausalWanSelfAttention(nn.Module):
         # KV cache is intentionally ignored; cache writes happen only in the
         # explicit KV-cache inference/commit path.
         if block_mask is not None:
-            assert _HAS_FLEX_ATTENTION, (
-                "Stage1 masked causal path requires torch.nn.attention.flex_attention; "
-                "install a torch >= 2.5 build."
-            )
             # EchoRoPE with explicit per-frame indices. The caller passes
             # `frame_indices` covering the valid token layout (teacher-forcing
             # clean+noisy or inference clean-history+noisy), so q/k share
@@ -981,15 +1143,22 @@ class CausalWanSelfAttention(nn.Module):
             attn_q, attn_k, attn_v, apply_fn_o = self._apply_fused_prope(
                 roped_q, roped_k, v, cam_viewmats, cam_K
             )
-            x_heads = flex_attention(
-                query=attn_q.transpose(1, 2),
-                key=attn_k.transpose(1, 2),
-                value=attn_v.transpose(1, 2),
-                block_mask=block_mask,
-            )
-            if apply_fn_o is not None:
-                x_heads = apply_fn_o(x_heads)
-            x_out = x_heads.transpose(1, 2)
+            if isinstance(block_mask, SegmentedBlockMask):
+                x_out = _run_segmented_block_mask_attention(attn_q, attn_k, attn_v, block_mask)
+                if apply_fn_o is not None:
+                    x_out = apply_fn_o(x_out.transpose(1, 2)).transpose(1, 2)
+            else:
+                assert _HAS_FLEX_ATTENTION, "Masked causal path requires FlexAttention"
+                _, _, flex_attention = _get_flex_attention_ops(device_type=attn_q.device.type)
+                x_heads = flex_attention(
+                    query=attn_q.transpose(1, 2),
+                    key=attn_k.transpose(1, 2),
+                    value=attn_v.transpose(1, 2),
+                    block_mask=block_mask,
+                )
+                if apply_fn_o is not None:
+                    x_heads = apply_fn_o(x_heads)
+                x_out = x_heads.transpose(1, 2)
 
             if cache_head_parallel:
                 x_out = sequence_model_parallel_all_gather(x_out, dim=2)
@@ -1346,16 +1515,19 @@ class CausalPropeSelfAttention(nn.Module):
             # ── Stage 1 teacher-forcing / cache-free validation path ──────────
             # PRoPE is already baked into proped_q/k by prope_qkv; we just feed
             # them through flex_attention with the caller-provided block mask.
-            assert _HAS_FLEX_ATTENTION, (
-                "Stage1 masked causal path requires torch.nn.attention.flex_attention; "
-                "install a torch >= 2.5 build."
-            )
-            x_out = flex_attention(
-                query=proped_q.transpose(1, 2),
-                key=proped_k.transpose(1, 2),
-                value=proped_v.transpose(1, 2),
-                block_mask=block_mask,
-            ).transpose(1, 2)
+            if isinstance(block_mask, SegmentedBlockMask):
+                x_out = _run_segmented_block_mask_attention(
+                    proped_q, proped_k, proped_v, block_mask
+                )
+            else:
+                assert _HAS_FLEX_ATTENTION, "Masked causal path requires FlexAttention"
+                _, _, flex_attention = _get_flex_attention_ops(device_type=proped_q.device.type)
+                x_out = flex_attention(
+                    query=proped_q.transpose(1, 2),
+                    key=proped_k.transpose(1, 2),
+                    value=proped_v.transpose(1, 2),
+                    block_mask=block_mask,
+                ).transpose(1, 2)
         elif kv_cache is None:
             # No cache: full attention over current chunk
             x_out = attention(proped_q, proped_k, proped_v)
@@ -2103,6 +2275,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         y_camera=None,
         r=None,
         aug_r=None,
+        strategy: str | None = None,
     ):
         """One-shot teacher-forcing forward over [clean | noisy] tokens.
 
@@ -2117,8 +2290,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         Camera viewmats/K (in y_camera) are concatenated to cover both halves.
         """
         device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
+        self.freqs = prepare_rope_freqs(self.freqs, device)
         self.num_frame_per_block = int(num_frame_per_block)
 
         # Bring (B, C_in, F, H, W) into the canonical list-of-clip form used by
@@ -2215,6 +2387,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         w_lat = int(grid_sizes_noisy[0][2].item())
         s_per_frame = h_lat * w_lat
         max_prior_clean_chunks = self.max_prior_clean_chunks
+        strategy = strategy or ("segmented" if device.type == "npu" else "flex")
         mask_key = (
             "tf",
             max_prior_clean_chunks,
@@ -2223,6 +2396,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             s_per_frame,
             num_frame_per_block,
             str(device),
+            strategy,
         )
         if not hasattr(self, "_tf_block_mask_cache"):
             self._tf_block_mask_cache = {}
@@ -2235,6 +2409,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 device=device,
                 max_prior_clean_chunks=max_prior_clean_chunks,
                 sink_size=int(self.sink_size),
+                strategy=strategy,
             )
             self._tf_block_mask_cache[mask_key] = (block_mask, padded_length)
         else:
@@ -2360,6 +2535,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         clean_history_timestep=None,  # scalar or tensor timestep for clean-history tokens
         r=None,  # noisy per-token target timestep for flow-map sampling
         clean_history_r_timestep=None,
+        strategy: str | None = None,
     ):
         """Re-run the transformer over [clean_history | noisy_chunk] for ONE
         denoising step. No KV cache used; the entire window is re-computed
@@ -2369,8 +2545,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         clean / noisy halves are no longer same-length-paired.
         """
         device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
+        self.freqs = prepare_rope_freqs(self.freqs, device)
         self.num_frame_per_block = int(num_frame_per_block)
 
         def _as_list(z):
@@ -2509,7 +2684,8 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             )
 
         # Build & cache the FlexAttention block mask per (Fc, Fn) shape.
-        mask_key = (Fc, Fn, s_per_frame, num_frame_per_block, str(device))
+        strategy = strategy or ("segmented" if device.type == "npu" else "flex")
+        mask_key = (Fc, Fn, s_per_frame, num_frame_per_block, str(device), strategy)
         if not hasattr(self, "_inf_block_mask_cache"):
             self._inf_block_mask_cache = {}
         cached = self._inf_block_mask_cache.get(mask_key)
@@ -2520,6 +2696,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 frame_seqlen=s_per_frame,
                 num_frame_per_block=num_frame_per_block,
                 device=device,
+                strategy=strategy,
             )
             self._inf_block_mask_cache[mask_key] = (block_mask, padded_length)
         else:
@@ -2656,6 +2833,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         """
         training_mode = kwargs.pop("training_mode", None)
         if training_mode is not None:
+            strategy_kwargs = {}
+            if "strategy" in kwargs:
+                strategy_kwargs["strategy"] = kwargs.pop("strategy")
             if training_mode == "inference_window":
                 clean_history = kwargs.pop("clean_history", None)
                 num_frame_per_block = kwargs.pop("num_frame_per_block", None)
@@ -2677,6 +2857,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                     clean_history_timestep=clean_history_timestep,
                     r=r,
                     clean_history_r_timestep=clean_history_r_timestep,
+                    **strategy_kwargs,
                 )
             if training_mode != "teacher_forcing":
                 raise ValueError(f"unsupported Wan training_mode={training_mode!r}")
@@ -2702,10 +2883,10 @@ class CausalWanModel(ModelMixin, ConfigMixin):
                 y_camera=y_camera,
                 r=r,
                 aug_r=aug_r,
+                **strategy_kwargs,
             )
         device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
+        self.freqs = prepare_rope_freqs(self.freqs, device)
         if kv_cache is not None:
             self.num_frame_per_block = self._infer_num_frame_per_block_from_t(t)
 

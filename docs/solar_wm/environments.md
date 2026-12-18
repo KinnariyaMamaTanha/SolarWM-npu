@@ -17,6 +17,12 @@ Blackwell GPUs. Follow the
 [realtime deployment guide](../../deploy/solar_wm/README.md)
 for its installation order, model downloads, and web demo commands.
 
+### Wan2.2 TI2V-5B on Ascend NPU
+
+For the `wan-npu` extra, `.venv-npu` setup, Ascend CANN initialization, and the
+measured Ascend 910B2C verification matrix, see the
+[Wan2.2 TI2V-5B NPU guide](../npu/wan22-ti2v-5b-npu-guide.md).
+
 SolarRenderer uses its own environment. Follow the
 [SolarRenderer tutorial](../solar_renderer/README.md#install) for installation,
 structure-conditioned inference, and LoRA training.

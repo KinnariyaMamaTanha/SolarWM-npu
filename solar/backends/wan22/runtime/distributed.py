@@ -5,10 +5,12 @@ from __future__ import annotations
 import functools
 import os
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
 from solar.errors import BackendContractError
+from solar.runtime.accel import resolve_accelerator
 from solar.runtime.topology import Topology
 
 
@@ -43,38 +45,74 @@ def apply_wan_activation_checkpointing(module: Any) -> int:
     return len(blocks)
 
 
-def initialize_torchrun(sp_size: int) -> Topology:
-    """Initialize NCCL and the model's sequence-parallel group layout."""
+def initialize_torchrun(sp_size: int, *, family: str = "wan22_ti2v_5b") -> Topology:
+    """Bind a device and initialize the model's sequence-parallel group layout."""
 
     try:
-        import torch
         import torch.distributed as dist
     except ImportError as exc:
         raise BackendContractError("Wan distributed runtime requires torch") from exc
-    from .sequence_parallel import init_sequence_parallel
+    from .sequence_parallel import init_sequence_parallel, reset_sequence_parallel_state
 
-    if not torch.cuda.is_available():
-        raise BackendContractError("Wan training requires CUDA")
+    accelerator = resolve_accelerator(
+        requested=None if family == "wan22_ti2v_5b" else "cuda", require_accelerator=True
+    )
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if local_world_size > accelerator.device_count or not (
+        0 <= local_rank < accelerator.device_count
+    ):
+        raise BackendContractError(
+            f"{accelerator.kind} visible device count={accelerator.device_count}, "
+            f"LOCAL_WORLD_SIZE={local_world_size}, LOCAL_RANK={local_rank}; "
+            "request one visible device per local process"
+        )
     if "WORLD_SIZE" in os.environ:
         topology = Topology.from_environ(sp_size)
     else:
         topology = Topology(1, 0, 1, 0, int(sp_size))
-    if topology.raw_world_size > 1 and not dist.is_initialized():
+    accelerator.bind(topology.local_rank)
+    created_default_group = False
+    if dist.is_initialized():
+        if str(dist.get_backend()).lower() != accelerator.dist_backend:
+            raise BackendContractError(
+                f"existing process group backend={dist.get_backend()} is incompatible with "
+                f"{accelerator.kind} backend={accelerator.dist_backend}"
+            )
+    elif topology.raw_world_size > 1:
         dist.init_process_group(
-            backend="nccl",
+            backend=accelerator.dist_backend,
             init_method="env://",
             timeout=timedelta(hours=1),
         )
-    torch.cuda.set_device(topology.local_rank)
-    init_sequence_parallel(sp_size=int(sp_size))
+        created_default_group = True
+    try:
+        init_sequence_parallel(sp_size=int(sp_size), backend=accelerator.dist_backend)
+    except Exception:
+        reset_sequence_parallel_state()
+        if created_default_group:
+            with suppress(Exception):
+                dist.destroy_process_group()
+        raise
     return topology
 
 
 def wrap_transformer_fsdp(module: Any, config: Mapping[str, Any], topology: Topology) -> Any:
     """Wrap every Wan transformer block with the configured mixed-precision policy."""
 
+    family = str(config.get("model", {}).get("family", "wan22_ti2v_5b"))
+    try:
+        device = resolve_accelerator(
+            requested=None if family == "wan22_ti2v_5b" else "cuda", require_accelerator=True
+        ).device(topology.local_rank)
+    except BackendContractError:
+        # CPU modules support contract tests without allocating accelerator memory.
+        parameter = next(module.parameters(), None)
+        if parameter is None or parameter.device.type == "meta":
+            raise
+        device = parameter.device
     if topology.raw_world_size == 1:
-        return module.to(topology.local_rank)
+        return module.to(device)
     import torch
     from torch.distributed.fsdp import (
         BackwardPrefetch,
@@ -111,7 +149,7 @@ def wrap_transformer_fsdp(module: Any, config: Mapping[str, Any], topology: Topo
         process_group=get_fsdp_process_group(),
         sharding_strategy=strategy,
         mixed_precision=mixed,
-        device_id=topology.local_rank,
+        device_id=device,
         use_orig_params=True,
         forward_prefetch=True,
         backward_prefetch=BackwardPrefetch.BACKWARD_PRE,
@@ -124,14 +162,22 @@ def wrap_transformer_fsdp(module: Any, config: Mapping[str, Any], topology: Topo
 
 
 def cleanup_torchrun() -> None:
-    import torch
     import torch.distributed as dist
 
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    from .sequence_parallel import reset_sequence_parallel_state
+
+    try:
+        try:
+            accelerator = resolve_accelerator()
+            if accelerator.kind != "cpu":
+                device = accelerator.device(int(os.environ.get("LOCAL_RANK", "0")))
+                accelerator.synchronize(device)
+                accelerator.empty_cache(device)
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+    finally:
+        reset_sequence_parallel_state()
 
 
 __all__ = [

@@ -16,6 +16,7 @@ import os
 import random
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -29,6 +30,16 @@ from solar.checkpoint import (
     verify_checkpoint,
 )
 from solar.errors import BackendContractError
+from solar.runtime.accel import (
+    autocast,
+    copy_to_device,
+    get_device_rng_state,
+    make_generator,
+    resolve_accelerator,
+    resolve_wan5b_execution_policy,
+    set_device_rng_state,
+)
+from solar.runtime.attention import npu_fusion_attention_available
 from solar.runtime.output_layout import checkpoint_model_dir, validation_staging_root
 from solar.runtime.randomness import model_init_seed
 from solar.training.ema import ShardedEMA
@@ -689,10 +700,10 @@ def _stage2_self_forcing_latents(
                 )
                 if start == 0:
                     timestep[:, 0] = 0.0
-                with torch.autocast(
-                    device_type=provider.device.type,
+                with autocast(
+                    provider.device,
                     dtype=torch.bfloat16,
-                    enabled=provider.device.type == "cuda",
+                    enabled=provider.device.type in {"cuda", "npu"},
                 ):
                     flow = provider.diffusion(
                         latents,
@@ -740,10 +751,10 @@ def _stage2_self_forcing_latents(
             commit_timestep = torch.zeros((1, chunk), device=provider.device, dtype=output.dtype)
             with (
                 torch.no_grad(),
-                torch.autocast(
-                    device_type=provider.device.type,
+                autocast(
+                    provider.device,
                     dtype=torch.bfloat16,
-                    enabled=provider.device.type == "cuda",
+                    enabled=provider.device.type in {"cuda", "npu"},
                 ),
             ):
                 provider.diffusion(
@@ -813,8 +824,7 @@ def _stage2_generated_sample(
     )
     if generation_pass.mode != "autoregressive":
         raise BackendContractError("Stage2 self forcing requires autoregressive mode")
-    rng = torch.Generator(device=provider.device)
-    rng.manual_seed(int(case.noise_seed))
+    rng = make_generator(int(case.noise_seed), device=provider.device)
     first, condition, camera, model_y = provider._conditions(
         case, latent_frames=generation_pass.rollout_latent_frames
     )
@@ -1222,6 +1232,8 @@ def _local_rng_state(rank: int, device: Any, reader: Any) -> dict[str, Any]:
         state_dict = getattr(reader, "state_dict", None)
     if not callable(state_dict):
         raise BackendContractError("Stage2 checkpoint requires a stateful data reader")
+    device_type = torch.device(device).type
+    device_rng = get_device_rng_state(device)
     return {
         "schema": "solarwm.wan22.stage2-rank-runtime.v1",
         "rank": int(rank),
@@ -1229,9 +1241,10 @@ def _local_rng_state(rank: int, device: Any, reader: Any) -> dict[str, Any]:
         "python": encode_python_rng_state(random.getstate()),
         "numpy": encode_numpy_rng_state(np.random.get_state()),
         "torch_cpu": torch.get_rng_state().cpu(),
-        "torch_cuda": (
-            torch.cuda.get_rng_state(device).cpu() if torch.device(device).type == "cuda" else None
-        ),
+        "device_rng_version": 1,
+        "accelerator_type": device_type,
+        "torch_device": device_rng,
+        "torch_cuda": device_rng if device_type == "cuda" else None,
     }
 
 
@@ -1267,6 +1280,29 @@ def _restore_rng_state(states: Any, *, rank: int, device: Any, reader: Any) -> N
         raise BackendContractError(f"Stage2 checkpoint has no RNG state for rank {rank}")
     if selected.get("schema") != "solarwm.wan22.stage2-rank-runtime.v1":
         raise BackendContractError("Stage2 checkpoint lacks exact rank-local runtime state")
+    target_type = torch.device(device).type
+    if "accelerator_type" in selected:
+        saved_type = str(selected.get("accelerator_type"))
+        if saved_type not in {"cuda", "npu", "cpu"}:
+            raise BackendContractError("Stage2 checkpoint accelerator RNG type is invalid")
+        try:
+            version = int(selected.get("device_rng_version", -1))
+        except (TypeError, ValueError):
+            version = -1
+        if version != 1:
+            raise BackendContractError("Stage2 checkpoint device RNG version is invalid")
+    else:
+        saved_type = (
+            "cuda" if (selected.get("torch_cuda") is not None or target_type == "cuda") else "cpu"
+        )
+    if saved_type != target_type and (
+        target_type in {"cuda", "npu"} or saved_type in {"cuda", "npu"}
+    ):
+        raise BackendContractError(
+            "Stage2 full resume requires matching accelerator RNG state: "
+            f"checkpoint={saved_type}, runtime={target_type}; use checkpoint.roles "
+            "initialization or standalone inference for cross-device weight loading"
+        )
     load_state_dict = getattr(reader, "load_state_dict", None)
     if not callable(load_state_dict):
         raise BackendContractError("Stage2 resume requires a stateful data reader")
@@ -1282,16 +1318,21 @@ def _restore_rng_state(states: Any, *, rank: int, device: Any, reader: Any) -> N
     ):
         raise BackendContractError("Stage2 checkpoint CPU RNG state is invalid")
     torch.set_rng_state(cpu_state)
-    if torch.device(device).type == "cuda":
-        cuda_state = selected.get("torch_cuda")
+    if target_type in {"cuda", "npu"}:
+        device_state = (
+            selected.get("torch_device")
+            if "torch_device" in selected
+            else selected.get("torch_cuda")
+        )
         if (
-            not isinstance(cuda_state, torch.Tensor)
-            or cuda_state.dtype != torch.uint8
-            or cuda_state.ndim != 1
-            or cuda_state.numel() == 0
+            not isinstance(device_state, torch.Tensor)
+            or device_state.device.type != "cpu"
+            or device_state.dtype != torch.uint8
+            or device_state.ndim != 1
+            or device_state.numel() == 0
         ):
-            raise BackendContractError("Stage2 checkpoint CUDA RNG state is invalid")
-        torch.cuda.set_rng_state(cuda_state, device)
+            raise BackendContractError("Stage2 checkpoint device RNG state is invalid")
+        set_device_rng_state(device_state, device)
 
 
 def _load_optimizer_state(module: Any, optimizer: Any, state: Mapping[str, Any]) -> None:
@@ -1653,7 +1694,9 @@ class Wan5BStage2Runtime:
         self.generation_runner = generation_runner
         self.video_encoder = video_encoder
         self.device = torch.device(
-            device if device is not None else ("cuda", int(topology.local_rank))
+            device
+            if device is not None
+            else resolve_accelerator(require_accelerator=True).device(int(topology.local_rank))
         )
         self.family = str(config["model"]["family"])
         self.is_writer = int(topology.sp_rank) == 0
@@ -1858,11 +1901,14 @@ class Wan5BStage2Runtime:
     ) -> tuple[Any, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
         batch = next(self.batches)
         camera = {
-            key: value.to(self.device, non_blocking=True) for key, value in batch["camera"].items()
+            key: copy_to_device(value, self.device, non_blocking=True, path="batch_h2d")
+            for key, value in batch["camera"].items()
         }
         encoded = self.codec.encode_stage2_batch(
             sample_ids=batch["sample_ids"],
-            first_pixels=batch["pixels"][:, :1].to(self.device, non_blocking=True),
+            first_pixels=copy_to_device(
+                batch["pixels"][:, :1], self.device, non_blocking=True, path="batch_h2d"
+            ),
             captions=batch["prompts"],
             camera=camera,
         )
@@ -1986,10 +2032,15 @@ class Wan5BStage2Runtime:
                 fake_x0 = reference_cfg(fake_cond, fake_uncond, fake_scale)
             else:
                 fake_x0 = fake_cond
-            _, real_cond = self._score_forward(self.teacher, noisy, condition, camera, timestep)
-            _, real_uncond = self._score_forward(
-                self.teacher, noisy, unconditional, camera, timestep
-            )
+            with (
+                self.teacher.resident_on_device()
+                if hasattr(self.teacher, "resident_on_device")
+                else nullcontext()
+            ):
+                _, real_cond = self._score_forward(self.teacher, noisy, condition, camera, timestep)
+                _, real_uncond = self._score_forward(
+                    self.teacher, noisy, unconditional, camera, timestep
+                )
             real_x0 = reference_cfg(
                 real_cond,
                 real_uncond,
@@ -2198,14 +2249,21 @@ def build_stage2_runtime(
     from ..sgf import validate_stage2_contract
 
     roles = validate_stage2_contract(config)
-    topology = initialize_torchrun(int(config["distributed"]["sequence_parallel_size"]))
+    topology = initialize_torchrun(
+        int(config["distributed"]["sequence_parallel_size"]), family="wan22_ti2v_5b"
+    )
     if int(topology.raw_world_size) != int(config["distributed"]["world_size"]):
         raise BackendContractError("Wan Stage2 torchrun world size differs from config")
-    compile_value = os.environ.get("SOLARWM_COMPILE_FLEX", "0").strip().lower()
-    if compile_value not in {"1", "true", "yes"}:
-        raise BackendContractError(
-            "Stage2 requires SOLARWM_COMPILE_FLEX=1 before Python imports the Wan model"
-        )
+    policy = resolve_wan5b_execution_policy(config)
+    if policy["accelerator"] == "npu":
+        if not npu_fusion_attention_available():
+            raise BackendContractError("Stage2 requires NPU fusion attention")
+    else:
+        compile_value = os.environ.get("SOLARWM_COMPILE_FLEX", "0").strip().lower()
+        if compile_value not in {"1", "true", "yes"}:
+            raise BackendContractError(
+                "Stage2 requires SOLARWM_COMPILE_FLEX=1 before Python imports the Wan model"
+            )
 
     # Rank zero verifies checkpoint presence and size before every 5B allocation;
     # each role's real payload contract is validated while loading it.
@@ -2214,15 +2272,16 @@ def build_stage2_runtime(
     probe_runtime(
         config,
         family="wan22_ti2v_5b",
-        require_cuda=True,
+        require_accelerator=True,
         require_transformer_weights=False,
         validate_index_contents=False,
     ).require_ready()
-    device = torch.device("cuda", int(topology.local_rank))
+    accel = resolve_accelerator(require_accelerator=True)
+    device = accel.device(int(topology.local_rank))
     init_seed = model_init_seed("wan22_ti2v_5b", int(config["data"]["seed"]))
 
     torch.manual_seed(init_seed)
-    torch.cuda.manual_seed_all(init_seed)
+    accel.manual_seed_all(init_seed)
     layout = WanAssetLayout.from_config(config)
     student = build_diffusion_architecture(config)
     text_encoder = WanTextEncoder(layout.text_encoder, layout.tokenizer)
@@ -2241,17 +2300,17 @@ def build_stage2_runtime(
 
     score_config = _score_model_config(config)
     torch.manual_seed(init_seed)
-    torch.cuda.manual_seed_all(init_seed)
+    accel.manual_seed_all(init_seed)
     teacher = build_diffusion_architecture(score_config)
     _, receipts["teacher"] = load_role_checkpoint(
         initialization=role_by_name["teacher"],
         receipt=receipts["teacher"],
         diffusion=teacher,
     )
-    teacher.module.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
+    teacher.module.eval().requires_grad_(False).to(dtype=torch.bfloat16)
 
     torch.manual_seed(init_seed)
-    torch.cuda.manual_seed_all(init_seed)
+    accel.manual_seed_all(init_seed)
     critic = build_diffusion_architecture(score_config)
     _, receipts["critic"] = load_role_checkpoint(
         initialization=role_by_name["critic"],
@@ -2261,8 +2320,15 @@ def build_stage2_runtime(
     critic.module.train().requires_grad_(True)
     critic.module = wrap_transformer_fsdp(critic.module, config, topology)
 
-    text_encoder.to(device)
-    vae.to(device)
+    offload_frozen = bool(config.get("runtime", {}).get("offload_frozen_components", False))
+    if offload_frozen:
+        teacher.configure_offload(device, enabled=True)
+        text_encoder.configure_offload(device, enabled=True)
+        vae.configure_offload(device, enabled=True)
+    else:
+        teacher.module.to(device=device)
+        text_encoder.to(device)
+        vae.to(device)
     student_optimizer = _adamw(student.module.parameters(), config["train"]["optimizer"])
     critic_optimizer = _adamw(critic.module.parameters(), config["train"]["critic_optimizer"])
     max_steps = int(config["train"]["max_steps"])
@@ -2292,7 +2358,7 @@ def build_stage2_runtime(
     )
     stream_seed = int(config["data"]["seed"]) * 100003 + int(topology.dp_rank) * 1024
     torch.manual_seed(stream_seed)
-    torch.cuda.manual_seed_all(stream_seed)
+    accel.manual_seed_all(stream_seed)
     loader = build_raw_dataloader(config, topology)
     runtime = Wan5BStage2Runtime(
         config,
@@ -2412,8 +2478,7 @@ class CudaWanStage2GenerationAdapter:
             def __init__(self, values: Mapping[str, Any], generation_plan: Any) -> None:
                 import torch
 
-                if not torch.cuda.is_available():
-                    raise BackendContractError("Wan Stage2 inference requires CUDA")
+                accel = resolve_accelerator(require_accelerator=True)
                 self.config = values
                 self.plan = generation_plan
                 self.family = str(values["model"]["family"])
@@ -2422,10 +2487,10 @@ class CudaWanStage2GenerationAdapter:
                     == "camera"
                 )
                 self.topology = initialize_torchrun(
-                    int(values["distributed"]["sequence_parallel_size"])
+                    int(values["distributed"]["sequence_parallel_size"]), family=self.family
                 )
                 self.is_writer = int(self.topology.sp_rank) == 0
-                self.device = torch.device("cuda", int(self.topology.local_rank))
+                self.device = accel.device(int(self.topology.local_rank))
                 (
                     self.checkpoint_path,
                     checkpoint_manifest_id,

@@ -339,6 +339,7 @@ def test_backend_run_applies_wan_compile_setting_before_lazy_import(
         return Backend()
 
     monkeypatch.delenv("SOLARWM_COMPILE_FLEX", raising=False)
+    monkeypatch.setenv("SOLAR_ACCELERATOR", "cuda")
     monkeypatch.setattr("solar.cli.load_config", lambda *_args: Resolved())
     monkeypatch.setattr(
         "solar.cli.validate_route",
